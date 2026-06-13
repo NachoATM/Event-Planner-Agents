@@ -10,6 +10,7 @@ válidas, nunca (0, 0).
 
 import logging
 import os
+import time
 from typing import Tuple
 
 import httpx
@@ -20,6 +21,10 @@ NOMINATIM_URL = os.getenv("NOMINATIM_URL", "https://nominatim.openstreetmap.org"
 
 # User-Agent requerido por la política de uso de Nominatim
 _HEADERS = {"User-Agent": "EventPlannerAgents/1.0 (event-planning-demo)"}
+
+# Simple in-memory cache: city_key → (lat, lon, expires_at)
+_GEO_CACHE: dict[str, tuple[float, float, float]] = {}
+_GEO_CACHE_TTL = 3600  # 1 hour
 
 # Coordenadas de respaldo para ciudades españolas frecuentes
 _FALLBACK: dict[str, Tuple[float, float]] = {
@@ -73,9 +78,15 @@ _FALLBACK: dict[str, Tuple[float, float]] = {
 async def geocode_city(city: str) -> Tuple[float, float]:
     """
     Devuelve (lat, lon) para la ciudad indicada.
-    Prioridad: Nominatim restringido a España → tabla de fallback → Madrid como último recurso.
+    Prioridad: cache → Nominatim restringido a España → tabla de fallback → Madrid.
     """
     city_key = city.lower().strip()
+
+    # Cache hit
+    cached = _GEO_CACHE.get(city_key)
+    if cached and time.monotonic() < cached[2]:
+        logger.info("Geocode cache hit para '%s'", city_key)
+        return cached[0], cached[1]
 
     try:
         async with httpx.AsyncClient(timeout=10.0, headers=_HEADERS) as client:
@@ -94,6 +105,7 @@ async def geocode_city(city: str) -> Tuple[float, float]:
             if results:
                 lat, lon = float(results[0]["lat"]), float(results[0]["lon"])
                 logger.info("Nominatim: '%s' → (%.4f, %.4f)", city, lat, lon)
+                _GEO_CACHE[city_key] = (lat, lon, time.monotonic() + _GEO_CACHE_TTL)
                 return lat, lon
     except Exception as exc:
         logger.warning("Nominatim error para '%s': %s", city, exc)

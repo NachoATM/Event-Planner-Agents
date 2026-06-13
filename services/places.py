@@ -11,6 +11,7 @@ inventar datos.
 
 import logging
 import os
+import time
 from typing import Any
 
 import httpx
@@ -22,6 +23,11 @@ SEARCH_RADIUS = int(os.getenv("SEARCH_RADIUS_METERS", "10000"))
 
 # Timeout del servidor Overpass (segundos) — evita que la query cuelgue
 _QUERY_TIMEOUT = 25
+
+# In-memory cache: cache_key → (results, expires_at)
+_PLACES_CACHE: dict[str, tuple[list, float]] = {}
+_PLACES_CACHE_TTL = 1800  # 30 minutes
+_OVERPASS_MAX_RETRIES = 2
 
 # Tags OSM considerados espacios válidos para eventos
 _VENUE_TAGS = [
@@ -54,23 +60,29 @@ def _coords(element: dict, fallback_lat: float, fallback_lon: float) -> tuple[fl
 
 
 async def _run_query(query: str) -> list[dict]:
-    """Ejecuta una query Overpass QL y devuelve los elementos; [] en caso de error."""
+    """Ejecuta una query Overpass QL y devuelve los elementos; [] en caso de error.
+    Reintenta hasta _OVERPASS_MAX_RETRIES veces ante fallos transitorios.
+    """
     req_headers = {
         "Accept": "application/json, */*",
         "User-Agent": "EventPlannerAgents/1.0 (event-planning-demo)",
     }
-    try:
-        async with httpx.AsyncClient(timeout=35.0) as client:
-            resp = await client.post(
-                OVERPASS_URL,
-                data={"data": query},
-                headers=req_headers,
-            )
-            resp.raise_for_status()
-            return resp.json().get("elements", [])
-    except Exception as exc:
-        logger.warning("Overpass query fallida: %s", exc)
-        return []
+    last_exc: Exception | None = None
+    for attempt in range(1, _OVERPASS_MAX_RETRIES + 1):
+        try:
+            async with httpx.AsyncClient(timeout=35.0) as client:
+                resp = await client.post(
+                    OVERPASS_URL,
+                    data={"data": query},
+                    headers=req_headers,
+                )
+                resp.raise_for_status()
+                return resp.json().get("elements", [])
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("Overpass intento %d/%d fallido: %s", attempt, _OVERPASS_MAX_RETRIES, exc)
+    logger.error("Overpass no disponible tras %d intentos: %s", _OVERPASS_MAX_RETRIES, last_exc)
+    return []
 
 
 async def search_event_venues(lat: float, lon: float, limit: int = 5) -> list[dict[str, Any]]:
@@ -79,6 +91,12 @@ async def search_event_venues(lat: float, lon: float, limit: int = 5) -> list[di
     Devuelve lista de dicts con name, type, address, lat, lon, osm_url, source.
     La lista puede estar vacía si OSM no tiene cobertura en esa zona.
     """
+    cache_key = f"venues:{round(lat, 2)},{round(lon, 2)}:{SEARCH_RADIUS}"
+    cached = _PLACES_CACHE.get(cache_key)
+    if cached and time.monotonic() < cached[1]:
+        logger.info("Places cache hit (venues) para (%.2f, %.2f)", lat, lon)
+        return cached[0]
+
     # Construimos la query uniendo todos los tipos de local válidos
     tag_selectors = "\n  ".join(
         f"node[{tag}](around:{SEARCH_RADIUS},{lat},{lon});\n"
@@ -124,6 +142,7 @@ async def search_event_venues(lat: float, lon: float, limit: int = 5) -> list[di
         if len(venues) >= limit:
             break
 
+    _PLACES_CACHE[cache_key] = (venues, time.monotonic() + _PLACES_CACHE_TTL)
     logger.info("search_event_venues: %d resultado(s) en radio %dm", len(venues), SEARCH_RADIUS)
     return venues
 
@@ -132,6 +151,12 @@ async def search_restaurants(lat: float, lon: float, limit: int = 5) -> list[dic
     """
     Busca restaurantes y salones de banquetes en OSM cerca de (lat, lon).
     """
+    cache_key = f"restaurants:{round(lat, 2)},{round(lon, 2)}:{SEARCH_RADIUS}"
+    cached = _PLACES_CACHE.get(cache_key)
+    if cached and time.monotonic() < cached[1]:
+        logger.info("Places cache hit (restaurants) para (%.2f, %.2f)", lat, lon)
+        return cached[0]
+
     query = (
         f"[out:json][timeout:{_QUERY_TIMEOUT}];\n"
         f"(\n"
@@ -178,5 +203,6 @@ async def search_restaurants(lat: float, lon: float, limit: int = 5) -> list[dic
         if len(restaurants) >= limit:
             break
 
+    _PLACES_CACHE[cache_key] = (restaurants, time.monotonic() + _PLACES_CACHE_TTL)
     logger.info("search_restaurants: %d resultado(s)", len(restaurants))
     return restaurants

@@ -509,16 +509,28 @@
     }
     .budget-total { font-weight: 600; font-size: 1rem; color: var(--ink); }
     .budget-bar-bg {
+      position: relative;
       height: 10px;
       background: var(--cream-dark);
       border-radius: 6px;
-      overflow: hidden;
+      overflow: visible;
       margin-bottom: .5rem;
     }
     .budget-bar-fill {
       height: 100%;
       border-radius: 6px;
       transition: width .8s ease;
+    }
+    .budget-bar-overflow {
+      position: absolute;
+      right: -6px;
+      top: -2px;
+      width: 6px;
+      height: 14px;
+      background: repeating-linear-gradient(
+        45deg, #b83232, #b83232 2px, transparent 2px, transparent 5px
+      );
+      border-radius: 2px;
     }
     .bar-green  { background: #2d7a4f; }
     .bar-yellow { background: #c9a227; }
@@ -607,6 +619,33 @@
     }
     .app-footer strong { color: var(--gold-light); }
 
+    /* ── Char counter ──────────────────────────────────────────────────────── */
+    .char-counter {
+      font-size: .75rem;
+      color: var(--ink-soft);
+      text-align: right;
+      margin-top: .25rem;
+    }
+    .char-counter.near-limit { color: var(--warning); }
+    .char-counter.at-limit   { color: var(--error); font-weight: 600; }
+
+    /* ── Copy button ───────────────────────────────────────────────────────── */
+    .copy-btn {
+      margin-left: auto;
+      flex-shrink: 0;
+      background: transparent;
+      border: 1px solid var(--border);
+      color: var(--ink-soft);
+      border-radius: 6px;
+      padding: .25rem .6rem;
+      font-size: .72rem;
+      cursor: pointer;
+      transition: background .15s, color .15s;
+      white-space: nowrap;
+    }
+    .copy-btn:hover { background: var(--cream-dark); color: var(--ink); }
+    .copy-btn.copied { color: var(--success); border-color: var(--success); }
+
     /* Scrollbar elegante */
     ::-webkit-scrollbar { width: 6px; }
     ::-webkit-scrollbar-track { background: transparent; }
@@ -639,7 +678,8 @@
       El orquestador analizará tu texto, extraerá la ficha del evento y coordinará los agentes
       especialistas (local, catering, costes, agenda, invitados y validación) en tiempo real.
     </p>
-    <textarea id="brief" placeholder="Ej: Quiero organizar una boda de 80 personas, presupuesto 15.000 €, estilo rústico, con jardín y catering incluido si es posible…" rows="5"></textarea>
+    <textarea id="brief" placeholder="Ej: Quiero organizar una boda de 80 personas, presupuesto 15.000 €, estilo rústico, con jardín y catering incluido si es posible…" rows="5" maxlength="2000"></textarea>
+    <div class="char-counter"><span id="brief-chars">0</span> / 2000</div>
     <div class="field-grid">
       <div class="field">
         <label for="city">Zona en España</label>
@@ -647,7 +687,7 @@
       </div>
       <div class="field">
         <label for="event-date">Fecha</label>
-        <input id="event-date" type="date" value="2025-09-01">
+        <input id="event-date" type="date">
       </div>
     </div>
     <div class="input-row">
@@ -735,6 +775,7 @@
             <div class="section-title">Programa del evento</div>
             <div class="section-sub" id="agenda-sub">Run-of-show generado con LLM</div>
           </div>
+          <button class="copy-btn" onclick="copyText('agenda-content', this)" title="Copiar programa">⎘ Copiar</button>
         </div>
         <div class="text-content" id="agenda-content"></div>
       </div>
@@ -746,6 +787,7 @@
             <div class="section-title">Texto de invitación</div>
             <div class="section-sub" id="invite-sub">Redactado por el Agente Invitados</div>
           </div>
+          <button class="copy-btn" onclick="copyText('invite-content', this)" title="Copiar invitación">⎘ Copiar</button>
         </div>
         <div class="text-content" id="invite-content"></div>
       </div>
@@ -830,8 +872,12 @@ async function checkOllama() {
 function fillExample() {
   document.getElementById("brief").value = EXAMPLE_BRIEF;
   document.getElementById("city").value = "Valencia";
-  document.getElementById("event-date").value = "2025-09-20";
-  document.getElementById("brief").focus();
+  // Use next September as example date
+  const now = new Date();
+  const exYear = now.getMonth() >= 8 ? now.getFullYear() + 1 : now.getFullYear();
+  document.getElementById("event-date").value = `${exYear}-09-20`;
+  briefEl.dispatchEvent(new Event("input")); // update char counter
+  briefEl.focus();
 }
 
 /* ============================================================
@@ -842,7 +888,9 @@ async function startPlan() {
   const city = document.getElementById("city").value.trim();
   const date = document.getElementById("event-date").value;
   if (!briefText && !city) {
-    alert("Describe tu evento o indica una zona antes de planificar.");
+    briefEl.focus();
+    briefEl.style.outline = "2px solid var(--error)";
+    setTimeout(() => { briefEl.style.outline = ""; }, 1800);
     return;
   }
 
@@ -1104,13 +1152,18 @@ function renderRestaurants(restaurants, coords) {
 
 /* Presupuesto */
 function renderBudget(data) {
-  const pct = Math.min(data.total_cost / data.budget, 1.5); // cap visual en 150 %
-  const displayPct = Math.min(pct * 100, 100);
-  const colorClass = pct <= 0.8 ? "bar-green" : pct <= 1.0 ? "bar-yellow" : "bar-red";
+  const rawPct = data.budget > 0 ? data.total_cost / data.budget : 1;
+  const colorClass = rawPct <= 0.8 ? "bar-green" : rawPct <= 1.0 ? "bar-yellow" : "bar-red";
   const verdictClass = data.within_budget ? "verdict-ok" : "verdict-bad";
   const verdictText = data.within_budget
-    ? `✓ Dentro del presupuesto (${(pct * 100).toFixed(0)} % utilizado)`
-    : `✗ Presupuesto excedido en €${fmtNum(data.total_cost - data.budget)}`;
+    ? `✓ Dentro del presupuesto (${(rawPct * 100).toFixed(0)} % utilizado)`
+    : `✗ Presupuesto excedido en €${fmtNum(data.total_cost - data.budget)} (${(rawPct * 100).toFixed(0)} %)`;
+
+  // Bar fill: show up to 100% of the visual bar; if over budget, clip at 100% and add overflow stripe
+  const barPct = Math.min(rawPct * 100, 100);
+  const overflowHtml = rawPct > 1
+    ? `<div class="budget-bar-overflow" title="${(rawPct * 100).toFixed(0)} % del presupuesto"></div>`
+    : "";
 
   document.getElementById("budget-meter").innerHTML = `
     <div class="budget-amounts">
@@ -1119,7 +1172,8 @@ function renderBudget(data) {
       <span>€${fmtNum(data.budget)}</span>
     </div>
     <div class="budget-bar-bg">
-      <div class="budget-bar-fill ${colorClass}" style="width: ${displayPct}%"></div>
+      <div class="budget-bar-fill ${colorClass}" style="width: ${barPct}%"></div>
+      ${overflowHtml}
     </div>
     <div class="budget-breakdown">
       <div class="breakdown-row"><span>Local (heurístico)</span><span>€${fmtNum(data.venue_cost)}</span></div>
@@ -1236,12 +1290,49 @@ function escHtml(str) {
 }
 
 /* ============================================================
+   COPY TO CLIPBOARD
+   ============================================================ */
+async function copyText(elementId, btn) {
+  const text = document.getElementById(elementId).textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    btn.textContent = "✓ Copiado";
+    btn.classList.add("copied");
+    setTimeout(() => { btn.textContent = "⎘ Copiar"; btn.classList.remove("copied"); }, 2000);
+  } catch {
+    btn.textContent = "Error";
+    setTimeout(() => { btn.textContent = "⎘ Copiar"; }, 2000);
+  }
+}
+
+/* ============================================================
    INICIO
    ============================================================ */
 checkOllama();
 
+// Set date input to ~3 months from today
+(function setDefaultDate() {
+  const d = new Date();
+  d.setMonth(d.getMonth() + 3);
+  const iso = d.toISOString().split("T")[0];
+  document.getElementById("event-date").value = iso;
+  document.getElementById("event-date").min = new Date().toISOString().split("T")[0];
+})();
+
+// Char counter for brief textarea
+const briefEl = document.getElementById("brief");
+const counterEl = document.getElementById("brief-chars");
+function updateCharCounter() {
+  const len = briefEl.value.length;
+  counterEl.textContent = len;
+  const cc = counterEl.parentElement;
+  cc.classList.toggle("near-limit", len >= 1600 && len < 2000);
+  cc.classList.toggle("at-limit", len >= 2000);
+}
+briefEl.addEventListener("input", updateCharCounter);
+
 // Permitir Ctrl+Enter para lanzar la planificación
-document.getElementById("brief").addEventListener("keydown", e => {
+briefEl.addEventListener("keydown", e => {
   if ((e.ctrlKey || e.metaKey) && e.key === "Enter") startPlan();
 });
 </script>

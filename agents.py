@@ -15,6 +15,7 @@ Guardarraíles (busca "# GUARDARRAÍL" en el código para localizarlos):
 """
 
 import logging
+import unicodedata
 from dataclasses import dataclass, field
 
 from services import llm, places
@@ -147,10 +148,10 @@ class CateringAgent(BaseAgent):
     name = "catering"
     description = "Busca restaurantes y estima coste de catering"
 
-    # Tabla de precio por cubierto según estilo (€/persona) — heurístico documentado
+    # Tabla de precio por cubierto según estilo (€/persona) — heurístico documentado.
+    # Las claves están sin tildes (se normalizan antes de buscar).
     _CPP_BY_STYLE: dict[str, float] = {
         "rustico":      45.0,
-        "rústico":      45.0,
         "elegante":     85.0,
         "formal":       90.0,
         "moderno":      55.0,
@@ -161,14 +162,21 @@ class CateringAgent(BaseAgent):
         "vintage":      48.0,
         "minimalista":  52.0,
         "tropical":     42.0,
+        "campestre":    43.0,
     }
     _DEFAULT_CPP = 50.0
+
+    @staticmethod
+    def _normalize_style(style: str) -> str:
+        """Strips accents and lowercases so 'Rústico' matches 'rustico'."""
+        nfkd = unicodedata.normalize("NFKD", style)
+        return "".join(c for c in nfkd if not unicodedata.combining(c)).lower()
 
     async def run(self, state: EventState) -> EventState:
         restaurants = await places.search_restaurants(state.lat, state.lon)
         state.restaurants = restaurants
 
-        style_key = state.brief.style.lower()
+        style_key = self._normalize_style(state.brief.style)
         cpp = self._CPP_BY_STYLE.get(style_key, self._DEFAULT_CPP)
         state.catering_cost = round(cpp * state.brief.guests, 2)
 

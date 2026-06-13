@@ -17,6 +17,7 @@ necesita replanificación. El orquestador emite el plan completo como
 import json
 import logging
 import re
+from datetime import datetime
 from typing import Any, AsyncGenerator
 
 from agents import (
@@ -27,8 +28,12 @@ from services import geocoding, llm
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_DATE = "septiembre 2025"
 DEFAULT_CITY = "Madrid"
+
+
+def _default_date() -> str:
+    year = datetime.now().year
+    return f"septiembre {year}"
 
 _SPANISH_MONTHS = (
     "enero", "febrero", "marzo", "abril", "mayo", "junio",
@@ -145,13 +150,23 @@ async def _llm_parse(text: str) -> dict:
     if not response:
         return {}
 
-    # Los LLMs a veces envuelven el JSON en markdown — lo extraemos con regex
-    match = re.search(r'\{[^{}]+\}', response, re.DOTALL)
-    if match:
-        try:
-            return json.loads(match.group())
-        except json.JSONDecodeError:
-            logger.warning("JSON del LLM inválido: %s", match.group()[:200])
+    # Los LLMs a veces envuelven el JSON en markdown — lo extraemos con regex.
+    # Usamos una búsqueda balanceada para soportar objetos anidados.
+    start = response.find("{")
+    if start != -1:
+        depth = 0
+        for i, ch in enumerate(response[start:], start):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    candidate = response[start : i + 1]
+                    try:
+                        return json.loads(candidate)
+                    except json.JSONDecodeError:
+                        logger.warning("JSON del LLM inválido: %s", candidate[:200])
+                    break
     return {}
 
 
@@ -200,7 +215,7 @@ def _regex_parse(text: str) -> dict:
     )
     if m:
         month = m.group(1).capitalize()
-        year = m.group(2) or "2025"
+        year = m.group(2) or str(datetime.now().year)
         result["date"] = f"{month} {year}"
 
     # Estilo: búsqueda de palabras clave de estilo
@@ -222,7 +237,7 @@ def _clean_city(value: str) -> str:
 def _format_date(value: str) -> str:
     raw = value.strip()
     if not raw:
-        return DEFAULT_DATE
+        return _default_date()
 
     # HTML date input: 2025-09-20 → 20 septiembre 2025
     m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", raw)
@@ -256,7 +271,7 @@ async def parse_brief(
     merged = {**regex_data, **{k: v for k, v in llm_data.items() if v not in (None, "", 0)}}
 
     city = city_override or merged.get("city") or DEFAULT_CITY
-    date = date_override or merged.get("date") or DEFAULT_DATE
+    date = date_override or merged.get("date") or _default_date()
 
     brief.city = _clean_city(str(city)) or DEFAULT_CITY
     brief.guests = max(1, int(float(merged.get("guests", 50))))

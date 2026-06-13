@@ -10,24 +10,42 @@ Flujo:
          → UI renderiza timeline + mapa + tarjetas de resultados
 """
 
+import asyncio
 import json
 import logging
+import logging.handlers
 import os
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 
 load_dotenv()  # Carga .env si existe
+
+_LOG_DIR = Path(__file__).parent / "logs"
+_LOG_DIR.mkdir(exist_ok=True)
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     datefmt="%H:%M:%S",
 )
+_file_handler = logging.handlers.RotatingFileHandler(
+    _LOG_DIR / "app.log",
+    maxBytes=2 * 1024 * 1024,  # 2 MB per file
+    backupCount=3,
+    encoding="utf-8",
+)
+_file_handler.setFormatter(logging.Formatter(
+    "%(asctime)s %(levelname)s %(name)s: %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
+))
+logging.getLogger().addHandler(_file_handler)
+
 logger = logging.getLogger(__name__)
+
+_PIPELINE_TIMEOUT = int(os.getenv("PIPELINE_TIMEOUT_SECONDS", "120"))
 
 app = FastAPI(
     title="Event Planner Agents",
@@ -43,9 +61,16 @@ STATIC_DIR = Path(__file__).parent / "static"
 # ---------------------------------------------------------------------------
 
 class PlanRequest(BaseModel):
-    brief: str  # Texto libre del usuario
-    city: str | None = None
-    date: str | None = None
+    brief: str = Field(..., min_length=1, max_length=2000)
+    city: str | None = Field(default=None, max_length=100)
+    date: str | None = Field(default=None, max_length=20)
+
+    @field_validator("brief")
+    @classmethod
+    def brief_not_blank(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("El brief no puede estar vacío")
+        return v
 
 
 # ---------------------------------------------------------------------------
@@ -67,14 +92,22 @@ async def plan_event(req: PlanRequest):
     orchestrator = Orchestrator()
 
     async def event_stream():
-        try:
+        async def _run():
             async for step in orchestrator.run(
                 req.brief.strip(),
                 city=req.city,
                 date=req.date,
             ):
-                payload = json.dumps(step, ensure_ascii=False)
-                yield f"data: {payload}\n\n"
+                yield step
+
+        try:
+            async with asyncio.timeout(_PIPELINE_TIMEOUT):
+                async for step in _run():
+                    payload = json.dumps(step, ensure_ascii=False)
+                    yield f"data: {payload}\n\n"
+        except TimeoutError:
+            logger.error("Pipeline timeout tras %ds", _PIPELINE_TIMEOUT)
+            yield f"data: {json.dumps({'type': 'error', 'message': f'El pipeline tardó más de {_PIPELINE_TIMEOUT}s. Inténtalo de nuevo.'}, ensure_ascii=False)}\n\n"
         except Exception as exc:
             logger.exception("Error catastrófico en el orquestador")
             error_payload = json.dumps(
