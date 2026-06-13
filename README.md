@@ -24,25 +24,49 @@ El sistema utiliza un modelo de orquestación secuencial con dependencias y un a
 
 
 
-Usuario (texto libre)
-│
-┌────▼────────────────────────────────────────────┐
-│             🧠 ORQUESTADOR                      │
-│  1. Parsea brief (LLM → regex fallback)         │
-│  2. Geocodifica ciudad (Nominatim/OSM)           │
-│  3. Llama agentes en orden de dependencias       │
-│  4. Fusiona estado · emite pasos SSE en vivo     │
-└──┬──────────┬──────────┬──────────┬─────────────┘
-│          │          │          │
-🏠 Ag.Local  🍔 Ag.Catering 💰 Ag.Costes 📅 Ag.Agenda + ✉️ Ag.Invitados
-(Overpass)   (Overpass)    (aritmética)    (LLM / plantilla)
-│          │          │
-└──┴──────────┴──────────┴──────────┘
-│
-⚖️ Ag. Crítico / Validador
-(coherencia + guardarraíles)
-│
-🚀 Plan del Evento (JSON → UI)
+```mermaid
+graph TD
+    %% Estilos de nodos
+    classDef orquestador fill:#e1f5fe,stroke:#0288d1,stroke-width:2px,color:#000;
+    classDef agentes fill:#f1f8e9,stroke:#7cb342,stroke-width:2px,color:#000;
+    classDef critico fill:#fff3e0,stroke:#f57c00,stroke-width:2px,color:#000;
+    classDef final fill:#e8f5e9,stroke:#388e3c,stroke-width:2px,color:#000;
+
+    Usuario[👤 Usuario <br><i>Texto libre</i>] --> ORQ
+
+    subgraph Orquestación Central
+        ORQ["🧠 ORQUESTADOR<br>1. Parsea brief (LLM ➔ regex)<br>2. Geocodifica ciudad (Nominatim)<br>3. Llama agentes en orden<br>4. Fusiona estado y emite SSE"]
+    end
+    class ORQ orquestador;
+
+    %% Conexiones a Agentes
+    ORQ --> A1
+    ORQ --> A2
+    ORQ --> A3
+    ORQ --> A4
+
+    subgraph Agentes Especialistas
+        A1["🏠 Ag.Local<br><i>Overpass API</i>"]
+        A2["🍔 Ag.Catering<br><i>Overpass API</i>"]
+        A3["💰 Ag.Costes<br><i>Aritmética pura</i>"]
+        A4["📅 Ag.Agenda + ✉️ Ag.Invitados<br><i>LLM / Plantilla</i>"]
+    end
+    class A1,A2,A3,A4 agentes;
+
+    %% Unión hacia el crítico
+    A1 --> CRT
+    A2 --> CRT
+    A3 --> CRT
+    A4 --> CRT
+
+    subgraph Validación
+        CRT["⚖️ Ag. Crítico / Validador<br><i>Coherencia + Guardarraíles</i>"]
+    end
+    class CRT critico;
+
+    %% Salida final
+    CRT --> OUT["🚀 Plan del Evento<br><i>JSON ➔ UI</i>"]
+    class OUT final;
 
 
 
