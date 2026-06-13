@@ -78,13 +78,13 @@ Usuario (texto libre)
 Sigue estos pasos para levantar el entorno en menos de 5 minutos:
 
 ### 1. Clonar y preparar el entorno
-# Entrar al directorio del proyecto
+#### Entrar al directorio del proyecto
 cd event-planner-agents
 
-# Crear el entorno virtual
+#### Crear el entorno virtual
 python -m venv .venv
 
-# Activar el entorno virtual
+#### Activar el entorno virtual
 source .venv/bin/activate      # En macOS/Linux
 .venv\Scripts\activate         # En Windows
 
@@ -92,21 +92,21 @@ source .venv/bin/activate      # En macOS/Linux
 
 ### 2. Instalar dependencias y Modelos
 
-# Instalar paquetes requeridos
+#### Instalar paquetes requeridos
 pip install -r requirements.txt
 
-# Descargar el modelo local (Peso: ~2 GB)
-# [Opcional: El sistema cuenta con fallbacks si no tienes Ollama]
+#### Descargar el modelo local (Peso: ~2 GB)
+#### [Opcional: El sistema cuenta con fallbacks si no tienes Ollama]
 ollama pull llama3.2
 
 
 
 ### 3. Configuración y Despliegue
 
-# Crear archivo de configuración inicial
+#### Crear archivo de configuración inicial
 cp .env.example .env
 
-# Arrancar el servidor de desarrollo
+#### Arrancar el servidor de desarrollo
 uvicorn main:app --reload --host 0.0.0.0 --port 8000
 
 
