@@ -77,7 +77,7 @@ Usuario (texto libre)
 
 Sigue estos pasos para levantar el entorno en menos de 5 minutos:
 
-* ### 1. Clonar y preparar el entorno
+  ### 1. Clonar y preparar el entorno
   * #### Entrar al directorio del proyecto
     cd event-planner-agents
 
@@ -90,7 +90,7 @@ Sigue estos pasos para levantar el entorno en menos de 5 minutos:
 
 
 
-* ### 2. Instalar dependencias y Modelos
+  ### 2. Instalar dependencias y Modelos
 
   * #### Instalar paquetes requeridos
     pip install -r requirements.txt
@@ -101,7 +101,7 @@ Sigue estos pasos para levantar el entorno en menos de 5 minutos:
 
 
 
-* ### 3. Configuración y Despliegue
+  ### 3. Configuración y Despliegue
 
   * #### Crear archivo de configuración inicial
     cp .env.example .env
