@@ -222,19 +222,21 @@ Para garantizar respuestas fiables y evitar las alucinaciones típicas de los LL
 
 ## 📂 Estructura del Proyecto
 
+```text
 event-planner-agents/
-├── 📄 main.py               # Punto de entrada FastAPI (Rutas UI, API y SSE)
-├── 🧠 orchestrator.py       # Core del sistema: Orquestador y CriticAgent
-├── 👥 agents.py             # Definición de los 5 agentes especialistas y esquemas Pydantic
-├── 🛠️ services/
-│   ├── 🦙 llm.py            # Conector de Ollama y lógica de fallbacks analíticos
-│   ├── 📍 geocoding.py      # Cliente de Nominatim con caché en memoria integrado
-│   └── 🗺️ places.py         # Cliente de Overpass API con reintentos automáticos
-├── 🎨 static/
-│   └── 🌐 index.html        # SPA React-free: Renderizado de mapa, timeline y tarjetas de datos
-├── 📊 logs/                 # Registro rotativo de auditoría técnica del sistema
-└── 📂 docs/
-    └── 📐 architecture.svg  # Gráfico vectorizado de los flujos de trabajo
+├── main.py                  # Punto de entrada FastAPI (Rutas UI, API y SSE)
+├── orchestrator.py          # Core del sistema: Orquestador y CriticAgent
+├── agents.py                # Definición de los 5 agentes especialistas y esquemas Pydantic
+├── services/                # Servicios y APIs externas
+│   ├── llm.py               # Conector de Ollama y lógica de fallbacks analíticos
+│   ├── geocoding.py         # Cliente de Nominatim con caché en memoria integrado
+│   └── places.py            # Cliente de Overpass API con reintentos automáticos
+├── static/                  # Frontend de la aplicación
+│   └── index.html           # SPA Vanilla JS: Renderizado de mapa, timeline y tarjetas
+├── logs/                    # Registro rotativo de auditoría técnica del sistema
+└── docs/                    # Documentación del sistema
+    └── architecture.svg     # Gráfico vectorizado de los flujos de trabajo
+```
 
 
 
