@@ -67,7 +67,7 @@ graph TD
     %% Salida final
     CRT --> OUT["🚀 Plan del Evento<br><i>JSON ➔ UI</i>"]
     class OUT final;
-
+```
 
 
 > 🌐 Puedes ver el diagrama detallado en [`docs/architecture.svg`](docs/architecture.svg).
