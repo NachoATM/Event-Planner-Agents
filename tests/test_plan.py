@@ -4,6 +4,8 @@ import asyncio
 import json
 import logging
 import sys
+import tempfile
+import time
 import unittest
 from datetime import date
 from pathlib import Path
@@ -20,7 +22,7 @@ import parsing
 from agents import UNKNOWN_DATE, CostAgent, CriticAgent, EventBrief, EventState
 from orchestrator import Orchestrator
 from parsing import BriefError, parse_brief
-from services import geocoding, places
+from services import geocoding, places, store
 
 logging.disable(logging.CRITICAL)  # sin ruido en consola ni en logs/app.log
 
@@ -241,7 +243,7 @@ class Events(unittest.TestCase):
 class Ranking(unittest.IsolatedAsyncioTestCase):
     async def names(self, elements, event_key, needs=(), search=places.search_event_venues):
         args = (event_key, list(needs)) if search is places.search_event_venues else (list(needs),)
-        with patch.object(places, "_search", AsyncMock(return_value=elements)):
+        with patch.object(places, "_zone", AsyncMock(return_value=elements)):
             return [p["name"] for p in await search(1.0, 1.0, *args)]
 
     async def test_order_depends_on_event_type(self):
@@ -263,7 +265,7 @@ class Ranking(unittest.IsolatedAsyncioTestCase):
             osm("Hostal Paco", tourism="hotel", website="https://x.es"),
         ]
         self.assertEqual(await self.names(elements, "boda"), [])
-        with patch.object(places, "_search", AsyncMock(return_value=elements)):
+        with patch.object(places, "_zone", AsyncMock(return_value=elements)):
             found = await places.search_event_venues(1.0, 1.0, "cumpleanos", ["infantil"])
         self.assertEqual([(v["name"], v["needs_met"]) for v in found], [("Circus Kids", ["infantil"])])
 
@@ -283,9 +285,15 @@ class Ranking(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             await self.names(elements, "", search=places.search_restaurants), ["Catering Lupe", "Casa Pepe"])
 
+    async def test_address_is_readable(self):
+        elements = [osm("Sala", amenity="events_venue", addr__street="Calle Mayor",
+                        addr__housenumber="3", addr__city="Madrid")]
+        with patch.object(places, "_zone", AsyncMock(return_value=elements)):
+            self.assertEqual((await places.search_event_venues(1, 1))[0]["address"], "Calle Mayor 3, Madrid")
+
     async def test_website_must_be_http(self):
         elements = [osm("Sala", amenity="events_venue", website="javascript:alert(1)")]
-        with patch.object(places, "_search", AsyncMock(return_value=elements)):
+        with patch.object(places, "_zone", AsyncMock(return_value=elements)):
             self.assertEqual((await places.search_event_venues(1, 1))[0]["website"], "")
 
 
@@ -342,11 +350,20 @@ class Critic(unittest.IsolatedAsyncioTestCase):
 
 class Services(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        places._PLACES_CACHE.clear()
-        geocoding._GEO_CACHE.clear()
-        delay = patch.object(places, "_RETRY_DELAY", 0)
-        delay.start()
-        self.addCleanup(delay.stop)
+        places._fetching.clear()
+        places._failed_at.clear()
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        for target, name, value in ((store, "DATA_DIR", Path(folder.name) / "data"),
+                                    (places, "OVERPASS_URLS", ["https://uno.test"]),
+                                    (places, "_RETRY_DELAY", 0), (places, "_PAUSE", 0)):
+            change = patch.object(target, name, value)
+            change.start()
+            self.addCleanup(change.stop)
+
+    @staticmethod
+    def found(*elements):
+        return httpx.Response(200, json={"elements": list(elements)})
 
     async def test_overpass_failure_is_not_cached(self):
         element = osm("Sala", amenity="events_venue")
@@ -373,6 +390,87 @@ class Services(unittest.IsolatedAsyncioTestCase):
                 await places._run_query("x")
             sleep.assert_awaited_once_with(places._BUSY_DELAY)
             self.assertEqual(len(calls), 2)
+
+    async def test_one_query_serves_every_plan_in_the_zone(self):
+        mock, calls = http_returns(places, self.found(
+            osm("Sala", amenity="events_venue"), osm("Casa Pepe", amenity="restaurant", phone="1"),
+            osm("Banquetes Sol", amenity="restaurant"),
+            osm("Salones Lejos", lat=1.08, amenity="restaurant", phone="1")))
+        with mock:
+            wedding = await places.search_event_venues(1, 1, "boda")
+            dinner = await places.search_event_venues(1.001, 1.001, "cena")
+            catering = await places.search_restaurants(1, 1)
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("Casa Pepe", [v["name"] for v in wedding])
+        self.assertIn("Casa Pepe", [v["name"] for v in dinner])
+        self.assertEqual([c["name"] for c in catering], ["Casa Pepe"])  # con contacto y cerca
+
+    async def test_next_server_answers_when_the_first_fails(self):
+        for failure in (httpx.ConnectError("x"), httpx.Response(504), httpx.Response(403)):
+            mock, calls = http_returns(places, failure, self.found())
+            with mock, patch.object(places, "OVERPASS_URLS", ["https://uno.test", "https://dos.test"]), \
+                    patch.object(places.asyncio, "sleep", AsyncMock()) as sleep:
+                await places._run_query("x")
+            self.assertEqual([c.url.host for c in calls], ["uno.test", "dos.test"])
+            sleep.assert_not_awaited()
+
+    async def test_old_copy_is_used_and_renewed(self):
+        query = places._zone_query(1, 1)
+        with patch.object(store.time, "time", return_value=time.time() - 40 * 86_400):
+            store.save(query, [osm("Antigua", amenity="events_venue")])
+        for response, after in ((httpx.Response(400), "Antigua"),
+                                (self.found(osm("Nueva", amenity="events_venue")), "Nueva")):
+            mock, _ = http_returns(places, response)
+            with mock:
+                self.assertEqual((await places.search_event_venues(1, 1))[0]["name"], "Antigua")
+                await asyncio.wait(places._fetching.values())
+            self.assertEqual(store.load(query)[0][0]["tags"]["name"], after)
+
+    async def test_slow_search_is_not_lost(self):
+        """Quien espera se rinde, pero la consulta termina y el siguiente la aprovecha."""
+        ready = asyncio.Event()
+
+        async def slow(query):
+            await ready.wait()
+            return [osm("Sala", amenity="events_venue")]
+
+        with patch.object(places, "_run_query", AsyncMock(side_effect=slow)) as run:
+            with self.assertRaises(TimeoutError):
+                async with asyncio.timeout(0.01):
+                    await places.search_event_venues(1, 1)
+            ready.set()
+            self.assertEqual(len(await places.search_event_venues(1, 1)), 1)
+        run.assert_awaited_once()
+
+    async def test_failed_service_gets_a_pause(self):
+        mock, calls = http_returns(places, httpx.Response(400))
+        with mock, patch.object(places, "_PAUSE", 30):
+            for search in (places.search_event_venues, places.search_restaurants):
+                with self.assertRaises(places.PlacesUnavailable):
+                    await search(1, 1)
+        self.assertEqual(len(calls), 1)
+
+    async def test_damaged_or_impossible_copy_is_ignored(self):
+        store.save("a", [1])
+        self.assertEqual(store.load("a")[0], [1])
+        for damaged in ("{", "[]", '{"value": 1}'):
+            store._path("a").write_text(damaged)
+            self.assertIsNone(store.load("a"))
+        with patch.object(store, "DATA_DIR", Path(__file__)):  # no es una carpeta
+            store.save("a", [1])
+            self.assertIsNone(store.load("a"))
+
+    async def test_zone_is_located_once(self):
+        place = [{"class": "boundary", "lat": "39.1", "lon": "-1.8"}]
+        mock, calls = http_returns(
+            geocoding, httpx.Response(200, json=place), httpx.ConnectError("x"))
+        with mock:
+            for _ in range(2):
+                self.assertEqual(await geocoding.geocode_city("Albacete"), (39.1, -1.8))
+            self.assertEqual(len(calls), 1)
+            with patch.object(geocoding, "_FRESH_SECONDS", 0):  # copia vieja y servicio caído
+                self.assertEqual(await geocoding.geocode_city("Albacete"), (39.1, -1.8))
+        self.assertEqual(len(calls), 2)
 
     async def test_overpass_error_inside_200(self):
         bad = {"elements": [], "remark": "runtime error: Query timed out"}

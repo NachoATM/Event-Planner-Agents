@@ -185,7 +185,7 @@ json
 6. **Ajusta el plan:** corrige la ficha, elige local y catering (o escribe los tuyos), pon tus tarifas reales, añade conceptos y edita los textos. El total y la validación se recalculan al momento.
 7. **Prepara la propuesta:** añade cliente, nombre de tu negocio y logotipo, y guárdala como PDF desde la ventana de impresión del navegador.
 
-> El servidor no guarda nada. El último plan y los datos de tu negocio se guardan solo en tu navegador; al preparar otro plan, el anterior se sustituye. Puedes borrarlo con **"Borrar este plan"**.
+> El servidor no guarda tus eventos ni tus clientes; solo una copia en `data/` de los datos públicos de los mapas (zonas buscadas y sus locales). El último plan y los datos de tu negocio se guardan solo en tu navegador; al preparar otro plan, el anterior se sustituye. Puedes borrarlo con **"Borrar este plan"**.
 
 ### 💻 Desde la API (Terminal)
 
@@ -235,10 +235,17 @@ Para garantizar respuestas fiables y evitar las alucinaciones típicas de los LL
 | --- | --- | --- |
 | `OLLAMA_HOST` | `http://localhost:11434` | Endpoint del servicio local de Ollama. |
 | `OLLAMA_MODEL` | `llama3.2` | Modelo fundacional a utilizar. |
-| `OVERPASS_URL` | `https://overpass-api.de/api/interpreter` | Servidor público para las consultas de OpenStreetMap. |
+| `OVERPASS_URL` | `overpass-api.de` y `overpass.private.coffee` | Servidores de Overpass separados por comas, en orden de preferencia. |
 | `NOMINATIM_URL` | `https://nominatim.openstreetmap.org` | Servidor para la resolución de coordenadas geográficas. |
 | `SEARCH_RADIUS_METERS` | `10000` | Radio máximo de búsqueda periférica (en metros). |
 | `PIPELINE_TIMEOUT_SECONDS` | `120` | Tiempo máximo del plan; los pasos que no lleguen usan su alternativa. |
+
+### Búsqueda de locales
+
+* La primera búsqueda en una zona hace una sola consulta a Overpass y guarda el resultado en `data/`. Los planes siguientes en esa zona no usan la red para buscar locales, sea cual sea el tipo de evento.
+* A los 30 días la copia se sigue usando y se renueva en segundo plano. Para forzar una búsqueda nueva, borra `data/`.
+* Si un servidor falla se pregunta al siguiente. Si la primera búsqueda tarda más de lo que espera el plan, sigue en marcha y basta con repetirla.
+* Los servidores públicos son gratuitos y compartidos. `overpass-api.de` pide a las aplicaciones comerciales usar un servidor propio o de pago; `overpass.private.coffee` admite uso comercial. Con muchos usuarios conviene un servidor propio.
 
 ---
 
@@ -254,8 +261,10 @@ event-planner-agents/
 ├── agents.py                # Agentes especialistas, CriticAgent y modelos de datos (dataclasses)
 ├── services/                # Servicios y APIs externas
 │   ├── llm.py               # Conector de Ollama
-│   ├── geocoding.py         # Cliente de Nominatim con caché en memoria integrado
-│   └── places.py            # Cliente de Overpass API: búsqueda y orden por idoneidad
+│   ├── geocoding.py         # Cliente de Nominatim
+│   ├── places.py            # Cliente de Overpass API: búsqueda y orden por idoneidad
+│   └── store.py             # Copia en disco de zonas y locales
+├── data/                    # Copia de los mapas (se crea sola; se puede borrar)
 ├── static/                  # Frontend de la aplicación
 │   ├── index.html           # Estructura de la página
 │   ├── app.css              # Estilos, incluida la impresión de la propuesta

@@ -4,6 +4,8 @@ usando Nominatim de OpenStreetMap. Sin API key.
 
 Política de uso: incluimos User-Agent descriptivo tal como exige Nominatim.
 
+Las zonas encontradas se guardan en disco: Nominatim pide no repetir consultas.
+
 Fallback: tabla de ciudades españolas comunes. Si la zona no se reconoce se lanza
 GeocodingError: nunca se sustituye por otra ciudad sin avisar al usuario.
 """
@@ -14,6 +16,8 @@ import time
 
 import httpx
 
+from services import store
+
 logger = logging.getLogger(__name__)
 
 NOMINATIM_URL = os.getenv("NOMINATIM_URL", "https://nominatim.openstreetmap.org")
@@ -21,9 +25,7 @@ NOMINATIM_URL = os.getenv("NOMINATIM_URL", "https://nominatim.openstreetmap.org"
 # User-Agent requerido por la política de uso de Nominatim
 _HEADERS = {"User-Agent": "EventPlannerAgents/1.0 (event-planning-demo)"}
 
-# Simple in-memory cache: city_key → (lat, lon, expires_at)
-_GEO_CACHE: dict[str, tuple[float, float, float]] = {}
-_GEO_CACHE_TTL = 3600  # 1 hour
+_FRESH_SECONDS = 180 * 86_400  # las ciudades no se mueven, pero OSM corrige errores
 
 # Clases de Nominatim que representan una zona. Descarta calles, paradas, comercios…
 # ("París, España" devuelve una calle de Tarragona).
@@ -90,16 +92,14 @@ def known_cities() -> tuple[str, ...]:
 async def geocode_city(city: str) -> tuple[float, float]:
     """
     Devuelve (lat, lon) para la ciudad indicada.
-    Prioridad: cache → Nominatim restringido a España → tabla de fallback.
+    Prioridad: copia en disco → Nominatim restringido a España → copia antigua → tabla.
     Lanza GeocodingError si ninguna fuente reconoce la zona.
     """
     city_key = city.lower().strip()
 
-    # Cache hit
-    cached = _GEO_CACHE.get(city_key)
-    if cached and time.monotonic() < cached[2]:
-        logger.info("Geocode cache hit para '%s'", city_key)
-        return cached[0], cached[1]
+    saved = store.load(f"zona:{city_key}")
+    if saved and time.time() - saved[1] < _FRESH_SECONDS:
+        return tuple(saved[0])
 
     service_failed = False
     try:
@@ -119,11 +119,14 @@ async def geocode_city(city: str) -> tuple[float, float]:
             if results:
                 lat, lon = float(results[0]["lat"]), float(results[0]["lon"])
                 logger.info("Nominatim: '%s' → (%.4f, %.4f)", city, lat, lon)
-                _GEO_CACHE[city_key] = (lat, lon, time.monotonic() + _GEO_CACHE_TTL)
+                store.save(f"zona:{city_key}", [lat, lon])
                 return lat, lon
     except Exception as exc:
         service_failed = True
         logger.warning("Nominatim error para '%s': %s", city, exc)
+
+    if service_failed and saved:
+        return tuple(saved[0])
 
     # Fallback: tabla local, solo con coincidencia exacta
     if city_key in _FALLBACK:

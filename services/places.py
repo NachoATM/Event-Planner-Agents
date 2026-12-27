@@ -8,6 +8,9 @@ cada uno con su URL de fuente verificable. Una lista vacía significa que OSM no
 tiene resultados; si el servicio falla se lanza PlacesUnavailable. Son casos
 distintos y el usuario debe poder diferenciarlos.
 
+Cada zona se consulta una sola vez, con todo lo que cualquier evento puede necesitar,
+y se guarda en disco. Los planes siguientes en esa zona no usan la red.
+
 La puntuación es una suma de reglas, sin IA: clase de lugar según el tipo de
 evento, nombre, requisitos confirmados, datos de contacto y distancia.
 """
@@ -23,23 +26,32 @@ from typing import Any
 import httpx
 
 import events
+from services import store
 
 logger = logging.getLogger(__name__)
 
-OVERPASS_URL = os.getenv("OVERPASS_URL", "https://overpass-api.de/api/interpreter")
+# Servidores en orden de preferencia: si uno falla se pregunta al siguiente
+OVERPASS_URLS = [url.strip() for url in os.getenv(
+    "OVERPASS_URL",
+    "https://overpass-api.de/api/interpreter,https://overpass.private.coffee/api/interpreter",
+).split(",") if url.strip()]
 SEARCH_RADIUS = int(os.getenv("SEARCH_RADIUS_METERS", "10000"))
 # Los restaurantes son miles en una ciudad grande: se buscan más cerca del centro
 _RESTAURANT_RADIUS = min(3000, SEARCH_RADIUS)
 
-# Timeout del servidor Overpass (segundos) — evita que la query cuelgue
-_QUERY_TIMEOUT = 25
+_QUERY_TIMEOUT = 25  # segundos que se conceden al servidor para resolver la consulta
 
-# In-memory cache: query → (elementos, expires_at)
-_PLACES_CACHE: dict[str, tuple[list, float]] = {}
-_PLACES_CACHE_TTL = 1800  # 30 minutes
-_OVERPASS_MAX_RETRIES = 2
-_RETRY_DELAY = 1.5  # segundos entre intentos
-_BUSY_DELAY = 10  # la espera que pide Overpass cuando está saturado (429 o 504)
+_FRESH_DAYS = 30        # pasado este plazo la copia se renueva en segundo plano
+_FRESH_DAYS_EMPTY = 1   # una zona sin nada puede ser un fallo del servidor
+_DAY = 86_400
+
+_ROUNDS = 2         # vueltas a la lista de servidores
+_RETRY_DELAY = 1.5  # segundos entre vueltas
+_BUSY_DELAY = 10    # la espera que pide Overpass cuando está saturado (429 o 504)
+_PAUSE = 30         # tras un fallo no se insiste durante este tiempo
+
+_fetching: dict[str, asyncio.Task] = {}  # consultas en marcha, para no duplicarlas
+_failed_at: dict[str, float] = {}
 
 
 class PlacesUnavailable(Exception):
@@ -105,70 +117,114 @@ def _distance_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     return 6371 * math.hypot(dx, math.radians(lat2 - lat1))
 
 
+async def _ask(client: httpx.AsyncClient, url: str, query: str) -> list[dict]:
+    resp = await client.post(url, data={"data": query})
+    resp.raise_for_status()
+    data = resp.json()
+    # Overpass responde 200 aunque la query falle a mitad: lo indica en "remark"
+    if "error" in data.get("remark", "").lower():
+        raise ValueError(data["remark"])
+    return data.get("elements", [])
+
+
 async def _run_query(query: str) -> list[dict]:
-    """Ejecuta una query Overpass QL y devuelve los elementos.
-    Reintenta ante fallos transitorios (red, 429 y 5xx) y lanza PlacesUnavailable
-    si no hay respuesta válida.
     """
-    req_headers = {
+    Pregunta a cada servidor hasta que uno responda. Si fallan todos espera y da otra
+    vuelta, salvo que ningún fallo sea transitorio. Lanza PlacesUnavailable.
+    """
+    headers = {
         "Accept": "application/json, */*",
         "User-Agent": "EventPlannerAgents/1.0 (event-planning-demo)",
     }
+    timeout = httpx.Timeout(_QUERY_TIMEOUT + 5, connect=5)
     last_exc: Exception | None = None
-    for attempt in range(1, _OVERPASS_MAX_RETRIES + 1):
-        try:
-            async with httpx.AsyncClient(timeout=35.0) as client:
-                resp = await client.post(
-                    OVERPASS_URL,
-                    data={"data": query},
-                    headers=req_headers,
-                )
-                resp.raise_for_status()
-                data = resp.json()
-                # Overpass responde 200 aunque la query falle a mitad: lo indica en "remark"
-                if "error" in data.get("remark", "").lower():
-                    raise ValueError(data["remark"])
-                return data.get("elements", [])
-        except Exception as exc:
-            last_exc = exc
-            logger.warning("Overpass intento %d/%d fallido: %s", attempt, _OVERPASS_MAX_RETRIES, exc)
-            delay = _RETRY_DELAY
-            if isinstance(exc, httpx.HTTPStatusError):
-                status = exc.response.status_code
-                if status != 429 and status < 500:
-                    break  # Error permanente: repetir la misma query no ayuda
-                if status in (429, 504):
-                    delay = _BUSY_DELAY
-            if attempt < _OVERPASS_MAX_RETRIES:
-                await asyncio.sleep(delay)
-    logger.error("Overpass no disponible: %s", last_exc)
+    async with httpx.AsyncClient(timeout=timeout, headers=headers) as client:
+        for round_number in range(1, _ROUNDS + 1):
+            delay = None  # None: repetir la misma consulta no ayudaría
+            for url in OVERPASS_URLS:
+                try:
+                    return await _ask(client, url, query)
+                except Exception as exc:
+                    last_exc = exc
+                    logger.warning("Overpass, %s: %s %s", url, type(exc).__name__, exc)
+                    status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+                    if status in (429, 504):
+                        delay = _BUSY_DELAY
+                    elif status is None or status >= 500:
+                        delay = max(delay or 0, _RETRY_DELAY)
+            if delay is None or round_number == _ROUNDS:
+                break
+            await asyncio.sleep(delay)
+    logger.error("Ningún servidor de Overpass disponible: %s", last_exc)
     raise PlacesUnavailable(str(last_exc)) from last_exc
 
 
-async def _search(filters: list[tuple[str, int]], lat: float, lon: float) -> list[dict]:
+def _zone_query(lat: float, lon: float) -> str:
     """
-    Todos los elementos con nombre que cumplan algún (filtro, radio en metros).
-    Sin límite: Overpass devuelve por antigüedad, así que recortar aquí dejaría
-    fuera a los mejores. Los fallos del servicio no se guardan en caché.
+    Todo lo que puede necesitar cualquier evento en la zona. Sin límite de resultados:
+    Overpass devuelve por antigüedad y recortar dejaría fuera a los mejores.
     """
-    selectors = "\n".join(f'  nwr["name"]{f}(around:{radius},{lat},{lon});' for f, radius in filters)
-    query = f"[out:json][timeout:{_QUERY_TIMEOUT}];\n(\n{selectors}\n);\nout center tags;"
-    cached = _PLACES_CACHE.get(query)
-    if cached and time.monotonic() < cached[1]:
-        logger.info("Places cache hit (%.2f, %.2f)", lat, lon)
-        return cached[0]
+    filters = [(_CATERER_FILTER, SEARCH_RADIUS)] + [
+        (f, _RESTAURANT_RADIUS if kind == "restaurant" else SEARCH_RADIUS)
+        for kind, (_, kind_filters) in VENUE_KINDS.items() for f in kind_filters
+    ]
+    # Centro redondeado (≈ 1 km): dos formas de nombrar una ciudad comparten la copia
+    selectors = "\n".join(
+        f'  nwr["name"]{f}(around:{radius},{lat:.2f},{lon:.2f});' for f, radius in filters)
+    return f"[out:json][timeout:{_QUERY_TIMEOUT}];\n(\n{selectors}\n);\nout center tags;"
 
-    elements = [e for e in await _run_query(query) if _best_name(e.get("tags", {}))]
-    _PLACES_CACHE[query] = (elements, time.monotonic() + _PLACES_CACHE_TTL)
-    logger.info("Overpass: %d candidato(s)", len(elements))
+
+async def _fetch(query: str) -> list[dict]:
+    try:
+        elements = [e for e in await _run_query(query) if _best_name(e.get("tags", {}))]
+    except PlacesUnavailable:
+        _failed_at[query] = time.monotonic()
+        raise
+    _failed_at.pop(query, None)
+    store.save(query, elements)
+    logger.info("Overpass: %d lugares guardados", len(elements))
     return elements
+
+
+def _start_fetch(query: str) -> asyncio.Task:
+    """Consulta en marcha para la zona, o una nueva si no la hay."""
+    task = _fetching.get(query)
+    if task is None:
+        task = _fetching[query] = asyncio.create_task(_fetch(query))
+
+        def finished(done: asyncio.Task) -> None:
+            _fetching.pop(query, None)
+            if not done.cancelled():
+                done.exception()  # ya está en el log; quizá nadie espere el resultado
+        task.add_done_callback(finished)
+    return task
+
+
+async def _zone(lat: float, lon: float) -> list[dict]:
+    """
+    Lugares de la zona. Una copia antigua se usa al momento y se renueva en segundo
+    plano. Sin copia hay que esperar a Overpass; si quien espera agota su tiempo la
+    consulta sigue, y su resultado sirve para el siguiente intento.
+    """
+    query = _zone_query(lat, lon)
+    paused = time.monotonic() - _failed_at.get(query, -math.inf) < _PAUSE
+    saved = store.load(query)
+    if saved:
+        elements, saved_at = saved
+        fresh_days = _FRESH_DAYS if elements else _FRESH_DAYS_EMPTY
+        if time.time() - saved_at > fresh_days * _DAY and not paused:
+            _start_fetch(query)
+        return elements
+    if paused:
+        raise PlacesUnavailable("El servicio acaba de fallar")
+    return await asyncio.shield(_start_fetch(query))
 
 
 def _place(element: dict, lat: float, lon: float, needs: list[str]) -> dict[str, Any]:
     """Datos comunes a locales y restaurantes."""
     tags = element.get("tags", {})
-    address = " ".join(filter(None, (
-        tags.get("addr:street"), tags.get("addr:housenumber"), tags.get("addr:city"))))
+    street = " ".join(filter(None, (tags.get("addr:street"), tags.get("addr:housenumber"))))
+    address = ", ".join(filter(None, (street, tags.get("addr:city"))))
     item_lat, item_lon = _coords(element, lat, lon)
     return {
         "name": _best_name(tags),
@@ -250,12 +306,8 @@ async def search_event_venues(
     """Locales adecuados para el tipo de evento, del más al menos idóneo."""
     needs = needs or []
     wanted = events.event_type(event_key).venues
-    filters = [
-        (f, _RESTAURANT_RADIUS if kind == "restaurant" else SEARCH_RADIUS)
-        for kind in wanted for f in VENUE_KINDS[kind][1]
-    ]
     scored = []
-    for element in await _search(filters, lat, lon):
+    for element in await _zone(lat, lon):
         tags = element["tags"]
         kind = _venue_kind(tags, wanted)
         if not kind:
@@ -275,17 +327,28 @@ async def search_event_venues(
     return _top(scored, limit)
 
 
+def _is_nearby_restaurant(element: dict, lat: float, lon: float) -> bool:
+    """La zona incluye hoteles, salas y salones de banquetes lejanos o sin contacto."""
+    tags = element["tags"]
+    distance = _distance_km(lat, lon, *_coords(element, lat, lon))
+    return (
+        tags.get("amenity") == "restaurant"
+        and bool(tags.get("website") or tags.get("phone"))
+        and distance <= _RESTAURANT_RADIUS / 1000 + 1  # margen por el centro redondeado
+    )
+
+
 async def search_restaurants(
     lat: float, lon: float, needs: list[str] | None = None, limit: int = 5,
 ) -> list[dict[str, Any]]:
     """Empresas de catering primero y, después, restaurantes con contacto."""
     needs = [n for n in needs or [] if n in events.CATERING_NEEDS]
-    filters = [(_CATERER_FILTER, SEARCH_RADIUS)] + [
-        (f, _RESTAURANT_RADIUS) for f in VENUE_KINDS["restaurant"][1]]
     scored = []
-    for element in await _search(filters, lat, lon):
+    for element in await _zone(lat, lon):
         tags = element["tags"]
         is_caterer = tags.get("craft") == "caterer"
+        if not is_caterer and not _is_nearby_restaurant(element, lat, lon):
+            continue
         cuisine = tags.get("cuisine", "")
         place = {
             **_place(element, lat, lon, needs),

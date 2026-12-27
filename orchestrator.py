@@ -45,7 +45,9 @@ logger = logging.getLogger(__name__)
 # Segundos para el plan completo y límite de cada consulta. Lo que sobra es para los textos.
 PIPELINE_TIMEOUT = int(os.getenv("PIPELINE_TIMEOUT_SECONDS", "120"))
 _PARSER_LIMIT = 30
-_SEARCH_LIMIT = 25
+# Los locales y el catering salen de la misma consulta: espera el primero que la pide
+_VENUE_LIMIT = 45
+_CATERING_LIMIT = 15
 
 
 # ---------------------------------------------------------------------------
@@ -249,6 +251,8 @@ class Orchestrator:
     def _time_limit(agent: BaseAgent, remaining: float) -> float:
         """Segundos para un agente. El programa deja la mitad del tiempo a la invitación."""
         remaining = max(0.0, remaining)
-        if isinstance(agent, (VenueAgent, CateringAgent)):
-            return min(_SEARCH_LIMIT, remaining)
+        if isinstance(agent, VenueAgent):
+            return min(_VENUE_LIMIT, remaining)
+        if isinstance(agent, CateringAgent):
+            return min(_CATERING_LIMIT, remaining)
         return remaining / 2 if isinstance(agent, AgendaAgent) else remaining
