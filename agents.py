@@ -167,7 +167,7 @@ class VenueAgent(BaseAgent):
     CostAgent pueda funcionar con datos coherentes.
     """
     name = "venue"
-    description = "Busca locales para eventos en OpenStreetMap"
+    description = "Buscando en OpenStreetMap"
 
     # Heurístico de coste mientras el usuario no indique la tarifa real: €/persona
     COST_PER_PERSON = 35.0
@@ -213,7 +213,7 @@ class CateringAgent(BaseAgent):
     declarada explícitamente, no generada por LLM).
     """
     name = "catering"
-    description = "Busca restaurantes y estima coste de catering"
+    description = "Buscando en OpenStreetMap"
 
     # Tabla de precio por cubierto según estilo (€/persona) — heurístico documentado.
     # Las claves están sin tildes (se normalizan antes de buscar).
@@ -278,7 +278,7 @@ class CostAgent(BaseAgent):
     persona. Añade los conceptos extra y un margen para imprevistos.
     """
     name = "cost"
-    description = "Calcula costes totales y verifica el presupuesto"
+    description = "Sumando local, catering e imprevistos"
 
     async def run(self, state: EventState) -> EventState:
         guests = state.brief.guests
@@ -327,7 +327,7 @@ class AgendaAgent(BaseAgent):
     es una degradación elegante que mantiene la demo operativa.
     """
     name = "agenda"
-    description = "Genera el programa del evento con LLM"
+    description = "Ordenando los horarios"
 
     async def run(self, state: EventState) -> EventState:
         b = state.brief
@@ -338,7 +338,7 @@ class AgendaAgent(BaseAgent):
             f"Genera un programa detallado (run-of-show) para: {_describe(b)}. Estilo '{b.style}', "
             f"{b.guests} invitados, lugar previsto {venue_name}, {b.city}. Fecha: {b.date}. "
             f"Incluye horarios concretos, nombre de cada actividad y quién es responsable. "
-            f"Formato: lista cronológica con 'HH:MM — Actividad (responsable)'. "
+            f"Formato: lista cronológica con 'HH:MM Actividad (responsable)'. "
             f"Idioma español. Texto plano, sin Markdown. Máximo 400 palabras."
         )
         system = "Eres un experto en planificación y coordinación de eventos sociales y corporativos."
@@ -364,8 +364,8 @@ class AgendaAgent(BaseAgent):
     def _template_agenda(self, b: EventBrief, venue_name: str) -> str:
         event = events.event_type(b.event_type)
         return "\n".join((
-            f"PROGRAMA — {event.label.upper()} · {b.date.upper()}",
-            f"{venue_name} · {b.city} · {b.guests} invitados",
+            f"Programa: {event.label}, {b.date}",
+            f"{venue_name}, {b.city}, {b.guests} invitados",
             "",
             *event.schedule,
         ))
@@ -381,7 +381,7 @@ class GuestAgent(BaseAgent):
     Herramienta: LLM vía Ollama. Fallback: plantilla con los datos reales del evento.
     """
     name = "guests"
-    description = "Redacta la invitación con LLM"
+    description = "Escribiendo el texto"
 
     async def run(self, state: EventState) -> EventState:
         b = state.brief
@@ -548,7 +548,7 @@ class CriticAgent:
         # ── COMPLETITUD ─────────────────────────────────────────────────────
         if state.venues_unavailable:
             issues.append("No se han podido buscar locales: OpenStreetMap no responde.")
-            suggestions.append("Vuelve a generar el plan en unos minutos.")
+            suggestions.append("Vuelve a preparar el plan en unos minutos.")
         elif not state.venues:
             issues.append("El plan aún no tiene local.")
             suggestions.append("Escribe uno que conozcas o prueba con una ciudad cercana.")

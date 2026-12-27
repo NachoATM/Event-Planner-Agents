@@ -3,253 +3,243 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Planificador de Eventos · IA Multiagente</title>
+  <title>Planificador de eventos</title>
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css">
   <link rel="stylesheet" href="/static/app.css">
 </head>
-<body>
+<body data-view="form">
 
-<!-- ── HEADER ────────────────────────────────────────────────────────────── -->
-<header class="app-header">
-  <div class="header-inner">
-    <div class="logo">
-      <div class="logo-glyph">◈</div>
-      <div>
-        <span class="logo-title">Planificador de Eventos</span>
-        <span class="logo-sub">Sistema Multiagente · IA Local</span>
-      </div>
-    </div>
-    <div class="status-badge" id="ollama-badge">Verificando Ollama…</div>
+<a class="skip-link" href="#main">Ir al contenido</a>
+
+<header class="app-bar">
+  <div class="wrap">
+    <span class="app-name"><svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="7.4" fill="none" stroke="currentColor" stroke-width="2.2"/><rect x="11.75" y=".5" width="8.5" height="4.6" rx="1.6" transform="rotate(0 16 16)"/><rect x="11.75" y=".5" width="8.5" height="4.6" rx="1.6" transform="rotate(60 16 16)"/><rect x="11.75" y=".5" width="8.5" height="4.6" rx="1.6" transform="rotate(120 16 16)"/><rect x="11.75" y=".5" width="8.5" height="4.6" rx="1.6" transform="rotate(180 16 16)"/><rect x="11.75" y=".5" width="8.5" height="4.6" rx="1.6" transform="rotate(240 16 16)"/><rect x="11.75" y=".5" width="8.5" height="4.6" rx="1.6" transform="rotate(300 16 16)"/></svg>Planificador de eventos</span>
+    <button type="button" class="btn" id="new-plan-btn" onclick="openForm()">Nuevo plan</button>
   </div>
 </header>
 
-<!-- ── CUERPO ─────────────────────────────────────────────────────────────── -->
-<div class="page-body">
+<main id="main" tabindex="-1">
 
-  <!-- INPUT -->
-  <section class="input-section">
-    <h2 class="input-label">Describe tu evento</h2>
-    <p class="input-hint">
-      El orquestador analizará tu texto, extraerá la ficha del evento y coordinará los agentes
-      especialistas (local, catering, costes, agenda, invitados y validación) en tiempo real.
-    </p>
-    <textarea id="brief" placeholder="Ej: Quiero organizar una boda de 80 personas, presupuesto 15.000 €, estilo rústico, con jardín y catering incluido si es posible…" rows="5" maxlength="2000"></textarea>
-    <div class="char-counter"><span id="brief-chars">0</span> / 2000</div>
-    <div class="field-grid">
-      <div class="field">
-        <label for="city">Zona en España (si no está en el texto)</label>
-        <input id="city" type="text" maxlength="100" placeholder="Ej: Costa Brava, Cádiz, Ribadesella, Salamanca">
-      </div>
-      <div class="field">
-        <label for="event-date">Fecha (opcional)</label>
-        <input id="event-date" type="date">
-      </div>
-    </div>
-    <div class="input-row">
-      <button class="btn-example" onclick="fillExample()">Cargar ejemplo de demo →</button>
-      <button class="btn-plan" id="plan-btn" onclick="startPlan()">
-        <span class="arrow">Planificar evento  →</span>
-        <span class="spin">⟳</span>
-      </button>
-    </div>
-    <div class="error-box" id="error-box" role="alert"></div>
-  </section>
-
-  <!-- ORQUESTACIÓN EN VIVO (oculta hasta que empiece) -->
-  <section class="orchestration-section" id="orch-section" style="display:none">
-    <div class="orch-header">
-      <div class="pulse-dot" id="orch-pulse"></div>
-      <div>
-        <div class="orch-title">Orquestación en vivo</div>
-        <div class="orch-subtitle">Los agentes se activan en secuencia · SSE stream</div>
-      </div>
-    </div>
-    <div class="timeline" id="timeline"></div>
-  </section>
-
-  <!-- RESULTADOS (ocultos hasta completar) -->
-  <div class="results-wrapper" id="results-wrapper" style="display:none">
-
-    <!-- Ficha del evento -->
-    <div class="brief-card" id="brief-card">
-      <div class="brief-card-title">Ficha del evento
-        <button type="button" class="copy-btn" id="edit-brief-btn" onclick="openBriefForm()">Editar ficha</button>
-      </div>
-      <div class="brief-chips" id="brief-chips"></div>
-      <p class="assumed-note" id="assumed-note"></p>
-      <form class="brief-form" id="brief-form" hidden>
-        <div class="form-grid">
-          <div class="field"><label for="ed-type">Tipo de evento</label><select id="ed-type"></select></div>
-          <div class="field"><label for="ed-city">Zona</label><input id="ed-city" type="text" maxlength="100" required></div>
-          <div class="field"><label for="ed-date">Fecha</label><input id="ed-date" type="text" maxlength="80" placeholder="20/09/2027 o mayo de 2027"></div>
-          <div class="field"><label for="ed-guests">Invitados</label><input id="ed-guests" type="number" min="1" max="100000" step="1" required></div>
-          <div class="field"><label for="ed-budget">Presupuesto (€)</label><input id="ed-budget" type="number" min="0" step="any" required></div>
-          <div class="field"><label for="ed-style">Estilo</label><input id="ed-style" type="text" maxlength="60" list="styles" required>
-            <datalist id="styles"><option>rústico<option>elegante<option>formal<option>moderno<option>casual<option>boho<option>industrial<option>vintage<option>minimalista<option>tropical<option>campestre</datalist></div>
+  <!-- INICIO: el mensaje a la izquierda, un ejemplo del resultado a la derecha -->
+  <div class="start">
+    <div class="start-work">
+      <section id="input-section" aria-labelledby="form-title">
+        <h1 id="form-title">Pega el mensaje de tu cliente</h1>
+        <p class="lead">Con esos datos se buscan locales y catering, se calcula el presupuesto y se prepara el programa. Después lo ajustas y generas la propuesta en PDF.</p>
+        <div class="composer">
+          <label class="visually-hidden" for="brief">Mensaje del cliente o descripción del evento</label>
+          <textarea id="brief" rows="7" maxlength="2000" aria-describedby="brief-help brief-counter" placeholder="Hola, nos casamos en Valencia y buscamos un sitio con jardín para unas 80 personas. Tenemos 15.000 € y nos gustaría algo rústico, con opciones sin gluten."></textarea>
+          <div class="char-counter" id="brief-counter"><span id="brief-chars">0</span> de 2000</div>
+          <div class="composer-fields">
+            <div>
+              <label for="city">Zona, si no la dice</label>
+              <input id="city" type="text" maxlength="100" placeholder="Ciudad o comarca">
+            </div>
+            <div>
+              <label for="event-date">Fecha, si no la dice</label>
+              <input id="event-date" type="date">
+            </div>
+          </div>
         </div>
-        <fieldset class="needs"><legend>Requisitos</legend><div id="ed-needs"></div></fieldset>
-        <p class="form-hint">Si cambias el tipo, la zona o los requisitos se buscarán locales nuevos.</p>
+        <div class="error-box" id="error-box" role="alert"></div>
         <div class="form-actions">
-          <button type="submit" class="btn-primary">Guardar cambios</button>
-          <button type="button" class="link-btn" onclick="closeBriefForm()">Cancelar</button>
+          <button type="button" class="btn btn-primary btn-large" id="plan-btn" onclick="startPlan()">Preparar plan</button>
+          <button type="button" class="text-btn" onclick="fillExample()">Rellenar con un ejemplo</button>
+          <button type="button" class="text-btn" id="back-to-plan" onclick="setView('plan')" hidden>Volver al plan abierto</button>
         </div>
-      </form>
-    </div>
-    <p class="plan-status" id="plan-status" role="status"></p>
-
-    <!-- Mapa -->
-    <div class="map-wrap">
-      <div id="map"></div>
-      <div class="map-legend">
-        <span class="legend-venue"><span class="legend-dot"></span>Locales para eventos</span>
-        <span class="legend-restaurant"><span class="legend-dot"></span>Restaurantes / catering</span>
+        <p class="start-help" id="brief-help">Se reconocen el tipo de evento, los invitados, el presupuesto, el estilo y requisitos como jardín, aparcamiento o dietas. Solo la zona es obligatoria; lo que falte se supone y podrás corregirlo.</p>
+        <p class="start-help" id="text-mode"></p>
+      </section>
+      <div id="busy-slot">
+        <!-- PROGRESO: al terminar se pliega al final del plan -->
+        <details class="progress" id="progress" hidden open>
+          <summary>Pasos seguidos para preparar el plan</summary>
+          <p class="progress-now" id="progress-now" role="status"></p>
+          <ol class="steps" id="steps"></ol>
+        </details>
       </div>
     </div>
 
-    <!-- Locales + Catering -->
-    <div class="two-col">
-      <div class="result-section" id="venues-section">
-        <div class="section-head">
-          <div class="section-icon icon-venue">🏛</div>
-          <div>
-            <div class="section-title">Locales para eventos</div>
-            <div class="section-sub">Ordenados por idoneidad. Elige uno</div>
+    <div class="start-sample" role="img" aria-label="Ejemplo de propuesta para una boda, con datos del evento, programa y presupuesto">
+      <p>Ejemplo de propuesta</p>
+      <div class="sheet" aria-hidden="true">
+        <div class="sheet-head"><p class="sheet-business">Tu negocio</p><p class="sheet-date">12 de enero de 2027</p></div>
+        <p class="sheet-title">Propuesta para vuestra boda</p>
+        <p class="sheet-client">Para Marta y Luis</p>
+        <dl class="sheet-facts">
+          <div><dt>Fecha</dt><dd>18 de septiembre de 2027</dd></div><div><dt>Zona</dt><dd>Valencia</dd></div>
+          <div><dt>Invitados</dt><dd>80</dd></div><div><dt>Estilo</dt><dd>Rústico</dd></div>
+        </dl>
+        <div class="sheet-part"><p class="sheet-h">Programa</p><table class="sheet-schedule">
+          <tr><th>12:00</th><td>Llegada de invitados</td></tr><tr><th>12:30</th><td>Ceremonia en el jardín</td></tr>
+          <tr><th>13:15</th><td>Cóctel y fotografías</td></tr><tr><th>14:30</th><td>Banquete</td></tr>
+          <tr><th>17:30</th><td>Primer baile y música</td></tr></table></div>
+        <div class="sheet-part"><p class="sheet-h">Presupuesto</p><table class="sheet-costs"><tbody>
+          <tr><td>Local<small>35 € × 80 invitados</small></td><td>2.800 €</td></tr>
+          <tr><td>Catering<small>60 € × 80 invitados</small></td><td>4.800 €</td></tr>
+          <tr><td>Música</td><td>450 €</td></tr><tr><td>Imprevistos (10 %)</td><td>805 €</td></tr></tbody>
+          <tfoot><tr><th>Total</th><td>8.855 €</td></tr></tfoot></table></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- PLAN -->
+  <div id="results-wrapper">
+    <header class="event" id="brief-card">
+      <div class="wrap">
+        <h1 id="plan-title" tabindex="-1"></h1>
+        <dl class="facts" id="brief-facts"></dl>
+        <button type="button" class="btn" id="edit-brief-btn" onclick="openBriefForm()">Editar datos</button>
+        <p class="note" id="assumed-note"></p>
+      </div>
+    </header>
+
+    <div class="wrap">
+    <form class="brief-form" id="brief-form" hidden>
+      <div class="form-grid">
+        <div class="field"><label for="ed-type">Tipo de evento</label><select id="ed-type"></select></div>
+        <div class="field"><label for="ed-city">Zona</label><input id="ed-city" type="text" maxlength="100" required></div>
+        <div class="field"><label for="ed-date">Fecha</label><input id="ed-date" type="text" maxlength="80" placeholder="20/09/2027 o mayo de 2027"></div>
+        <div class="field"><label for="ed-guests">Invitados</label><input id="ed-guests" type="number" min="1" max="100000" step="1" required></div>
+        <div class="field"><label for="ed-budget">Presupuesto (€)</label><input id="ed-budget" type="number" min="0" step="any" required></div>
+        <div class="field"><label for="ed-style">Estilo</label><input id="ed-style" type="text" maxlength="60" list="styles" required>
+          <datalist id="styles"><option>rústico<option>elegante<option>formal<option>moderno<option>casual<option>boho<option>industrial<option>vintage<option>minimalista<option>tropical<option>campestre</datalist></div>
+      </div>
+      <fieldset class="needs"><legend>Requisitos</legend><div id="ed-needs"></div></fieldset>
+      <p class="form-hint">Al cambiar el tipo, la zona o los requisitos se buscan locales nuevos.</p>
+      <div class="form-actions">
+        <button type="submit" class="btn btn-primary">Guardar cambios</button>
+        <button type="button" class="btn" onclick="closeBriefForm()">Cancelar</button>
+      </div>
+    </form>
+      <p class="plan-status" id="plan-status" role="status"></p>
+    </div>
+
+    <div class="wrap columns">
+      <div class="work">
+        <section id="places" aria-labelledby="places-title">
+          <div class="part-head">
+            <h2 id="places-title">Local y catering</h2>
+            <p class="note">Por orden de adecuación al evento. Datos de OpenStreetMap, sin confirmar con el proveedor.</p>
           </div>
-        </div>
-        <div class="place-list" id="venues-list"></div>
-        <form class="own-place" onsubmit="addOwnPlace(event, 'venue')">
-          <input type="text" maxlength="200" aria-label="Nombre de tu local" placeholder="¿Tienes otro local? Escríbelo">
-          <button type="submit" class="copy-btn">Usar este</button>
-        </form>
-      </div>
-
-      <div class="result-section" id="catering-section">
-        <div class="section-head">
-          <div class="section-icon icon-restaurant">🍽</div>
-          <div>
-            <div class="section-title">Restaurantes / catering</div>
-            <div class="section-sub">Elige uno cuando lo tengas claro</div>
+          <div id="map-block">
+            <div id="map" role="region" aria-label="Mapa de locales y catering"></div>
+            <p class="map-legend"><span class="pin pin-venue"></span> Local <span class="pin pin-caterer"></span> Catering o restaurante</p>
           </div>
-        </div>
-        <div class="place-list" id="restaurants-list"></div>
-        <form class="own-place" onsubmit="addOwnPlace(event, 'caterer')">
-          <input type="text" maxlength="200" aria-label="Nombre de tu catering" placeholder="¿Tienes otro catering? Escríbelo">
-          <button type="submit" class="copy-btn">Usar este</button>
-        </form>
-      </div>
-    </div>
-
-    <!-- Presupuesto -->
-    <div class="result-section" id="cost-section">
-      <div class="section-head">
-        <div class="section-icon icon-cost">€</div>
-        <div>
-          <div class="section-title">Desglose de costes</div>
-          <div class="section-sub">Escribe tus tarifas; mientras tanto se usan estimaciones</div>
-        </div>
-      </div>
-      <div class="budget-bar-bg"><div class="budget-bar-fill" id="budget-fill"></div></div>
-      <div id="cost-rows"></div>
-      <button type="button" class="btn-example" id="add-extra-btn" onclick="addExtra()">Añadir concepto</button>
-      <div class="cost-row cost-static">
-        <label class="cost-concept" for="contingency">Margen para imprevistos</label>
-        <span class="cost-pct"><input class="cost-amount" id="contingency" type="number" min="0" max="100" step="any" inputmode="decimal"> %</span>
-        <span></span><div class="cost-total" id="contingency-total"></div><span></span>
-      </div>
-      <div class="cost-row cost-static cost-sum"><div class="cost-concept">Total</div><span></span><span></span><div class="cost-total" id="plan-total"></div><span></span></div>
-      <div class="cost-row cost-static"><div class="cost-concept">Presupuesto disponible</div><span></span><span></span><div class="cost-total" id="plan-budget"></div><span></span></div>
-      <div class="budget-verdict" id="budget-verdict"></div>
-    </div>
-
-    <!-- Agenda + Invitación -->
-    <div class="two-col">
-      <div class="result-section">
-        <div class="section-head">
-          <div class="section-icon icon-agenda">📋</div>
-          <div>
-            <div class="section-title">Programa del evento</div>
-            <div class="section-sub" id="agenda-sub"></div>
+          <div class="pair">
+            <div>
+              <fieldset class="choices"><legend>Local</legend><div id="venues-list"></div></fieldset>
+            <form class="own-place" onsubmit="addOwnPlace(event, 'venue')">
+              <input type="text" maxlength="200" aria-label="Nombre de otro local" placeholder="Otro local">
+              <button type="submit" class="btn">Añadir</button>
+            </form>
+            </div>
+            <div>
+              <fieldset class="choices"><legend>Catering</legend><div id="restaurants-list"></div></fieldset>
+            <form class="own-place" onsubmit="addOwnPlace(event, 'caterer')">
+              <input type="text" maxlength="200" aria-label="Nombre de otro catering" placeholder="Otro catering">
+              <button type="submit" class="btn">Añadir</button>
+            </form>
+            </div>
           </div>
-          <button class="copy-btn" onclick="regenerateText('agenda', this)">Regenerar</button>
-          <button class="copy-btn" onclick="copyText('agenda-content', this)" title="Copiar programa">⎘ Copiar</button>
-        </div>
-        <textarea class="text-content" id="agenda-content" aria-label="Programa del evento" maxlength="20000"></textarea>
-      </div>
+        </section>
 
-      <div class="result-section">
-        <div class="section-head">
-          <div class="section-icon icon-invite">✉</div>
-          <div>
-            <div class="section-title">Texto de invitación</div>
-            <div class="section-sub" id="invite-sub"></div>
+        <section id="cost-section" aria-labelledby="cost-title">
+          <div class="part-head">
+            <h2 id="cost-title">Presupuesto</h2>
+            <p class="note">Si dejas un precio vacío se usa la estimación que aparece en gris.</p>
           </div>
-          <button class="copy-btn" onclick="regenerateText('invitation', this)">Regenerar</button>
-          <button class="copy-btn" onclick="copyText('invite-content', this)" title="Copiar invitación">⎘ Copiar</button>
+          <div class="costs">
+            <div class="cost-row cost-head" aria-hidden="true"><span>Concepto</span><span>Precio (€)</span><span>Se aplica</span><span>Importe</span><span></span></div>
+            <div id="cost-rows"></div>
+            <div class="cost-row">
+              <label for="contingency">Margen para imprevistos</label>
+              <input class="cost-amount" id="contingency" type="number" min="0" max="100" step="any" inputmode="decimal">
+              <span>% del subtotal</span><span class="cost-total" id="contingency-total"></span><span></span>
+            </div>
+            <div class="cost-row cost-sum"><span>Total</span><span class="cost-total" id="plan-total"></span></div>
+            <div class="cost-row cost-end"><span>Presupuesto del cliente</span><span class="cost-total" id="plan-budget"></span></div>
+            <div class="cost-row cost-end"><span id="budget-diff-label"></span><span class="cost-total" id="budget-diff"></span></div>
+          </div>
+          <button type="button" class="btn" id="add-extra-btn" onclick="addExtra()">Añadir concepto</button>
+        </section>
+
+        <div class="pair texts">
+          <section class="text-part" id="agenda" aria-labelledby="agenda-title">
+            <div class="part-head">
+              <h2 id="agenda-title">Programa</h2>
+              <button type="button" class="btn" aria-label="Regenerar el programa" onclick="regenerateText('agenda', this)">Regenerar</button>
+              <button type="button" class="btn" aria-label="Copiar el programa" onclick="copyText('agenda-content', this)">Copiar</button>
+            </div>
+            <textarea class="text-content" id="agenda-content" aria-labelledby="agenda-title" aria-describedby="agenda-sub" maxlength="20000"></textarea>
+            <p class="note" id="agenda-sub"></p>
+          </section>
+          <section class="text-part" id="invitation" aria-labelledby="invitation-title">
+            <div class="part-head">
+              <h2 id="invitation-title">Invitación</h2>
+              <button type="button" class="btn" aria-label="Regenerar la invitación" onclick="regenerateText('invitation', this)">Regenerar</button>
+              <button type="button" class="btn" aria-label="Copiar la invitación" onclick="copyText('invite-content', this)">Copiar</button>
+            </div>
+            <textarea class="text-content" id="invite-content" aria-labelledby="invitation-title" aria-describedby="invite-sub" maxlength="20000"></textarea>
+            <p class="note" id="invite-sub"></p>
+          </section>
         </div>
-        <textarea class="text-content" id="invite-content" aria-label="Texto de invitación" maxlength="20000"></textarea>
       </div>
-    </div>
 
-    <!-- Validación -->
-    <div class="validation-card" id="validation-card">
-      <div class="section-head">
-        <div class="section-icon icon-critic">⚖</div>
-        <div>
-          <div class="section-title">Informe del Agente Crítico</div>
-          <div class="section-sub">Validación de coherencia y guardarraíles</div>
+      <aside class="side summary" aria-label="Resumen del plan">
+        <div class="summary-total">
+          <div>
+            <span id="summary-label"></span>
+            <strong id="summary-total"></strong>
+            <span id="summary-diff"></span>
+          </div>
+          <button type="button" class="btn btn-primary" id="proposal-btn" onclick="openProposal()">Preparar propuesta</button>
         </div>
-      </div>
-      <div id="validation-content"></div>
+        <section id="review" aria-label="Revisión del plan"></section>
+      </aside>
     </div>
 
-    <!-- Warnings -->
-    <div class="warnings-box" id="warnings-box" style="display:none">
-      <div id="warnings-content"></div>
+    <div class="wrap plan-foot">
+      <div id="progress-slot"></div>
+      <p class="note"><span id="save-note"></span> <button type="button" class="text-btn" onclick="deletePlan()">Borrar este plan</button></p>
     </div>
-
-    <div class="proposal-cta">
-      <div>
-        <div class="section-title">Propuesta para el cliente</div>
-        <p class="section-sub">Un documento con tu marca, listo para revisar y guardar como PDF.</p>
-      </div>
-      <button type="button" class="btn-primary" id="proposal-btn" onclick="openProposal()">Preparar propuesta</button>
-    </div>
-
-  </div><!-- /results-wrapper -->
-</div><!-- /page-body -->
+  </div>
+</main>
 
 <!-- ── PROPUESTA ──────────────────────────────────────────────────────────── -->
-<section class="proposal" id="proposal" aria-labelledby="proposal-heading" hidden>
-  <form class="proposal-form" id="proposal-form">
-    <button type="button" class="link-btn" onclick="closeProposal()">← Volver al plan</button>
-    <h2 id="proposal-heading" tabindex="-1">Propuesta</h2>
-    <div class="proposal-checks" id="pr-checks"></div>
-    <div class="field"><label for="pr-client">Cliente</label><input id="pr-client" type="text" maxlength="100"></div>
-    <div class="field"><label for="pr-title">Título</label><input id="pr-title" type="text" maxlength="120"></div>
-    <div class="field"><label for="pr-intro">Presentación (opcional)</label><textarea id="pr-intro" rows="3" maxlength="1500"></textarea></div>
-    <label class="check"><input type="checkbox" id="pr-show-agenda" checked> Incluir programa</label>
-    <label class="check"><input type="checkbox" id="pr-show-costs" checked> Incluir desglose de precios</label>
-    <h3>Tu negocio</h3>
-    <p class="form-hint">Se recuerda en este navegador para la próxima propuesta.</p>
-    <div class="field"><label for="pr-business">Nombre</label><input id="pr-business" type="text" maxlength="100"></div>
-    <div class="field"><label for="pr-contact">Contacto</label><input id="pr-contact" type="text" maxlength="200" placeholder="Teléfono, correo, web"></div>
-    <div class="field"><label for="pr-logo">Logotipo</label><input id="pr-logo" type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml"></div>
-    <button type="button" class="link-btn" id="logo-remove" onclick="removeLogo()" hidden>Quitar logotipo</button>
-    <p class="field-error" id="logo-error" role="alert"></p>
-    <div class="field"><label for="pr-terms">Condiciones</label><textarea id="pr-terms" rows="4" maxlength="1500"></textarea></div>
-    <button type="submit" class="btn-primary">Guardar como PDF</button>
-    <p class="form-hint">En la ventana de impresión, elige «Guardar como PDF».</p>
-  </form>
-  <article class="sheet" id="sheet"></article>
+<section id="proposal" aria-labelledby="proposal-heading" hidden>
+  <div class="proposal-bar">
+    <div class="wrap">
+      <h1 id="proposal-heading" tabindex="-1">Propuesta para el cliente</h1>
+      <span class="note">Se abre la ventana de impresión: elige «Guardar como PDF».</span>
+      <button type="button" class="btn" onclick="closeProposal()">Volver al plan</button>
+      <button type="submit" class="btn btn-primary" form="proposal-form">Guardar como PDF</button>
+    </div>
+  </div>
+  <div class="wrap proposal">
+    <form class="proposal-form" id="proposal-form">
+      <div id="pr-checks"></div>
+      <div class="field"><label for="pr-client">Cliente</label><input id="pr-client" type="text" maxlength="100"></div>
+      <div class="field"><label for="pr-title">Título</label><input id="pr-title" type="text" maxlength="120"></div>
+      <div class="field"><label for="pr-intro">Presentación (opcional)</label><textarea id="pr-intro" rows="3" maxlength="1500"></textarea></div>
+      <label class="check"><input type="checkbox" id="pr-show-agenda" checked> Incluir programa</label>
+      <label class="check"><input type="checkbox" id="pr-show-costs" checked> Incluir desglose de precios</label>
+      <h2>Tu negocio</h2>
+      <p class="note">Se recuerda en este navegador para la próxima propuesta.</p>
+      <div class="field"><label for="pr-business">Nombre</label><input id="pr-business" type="text" maxlength="100"></div>
+      <div class="field"><label for="pr-contact">Contacto</label><input id="pr-contact" type="text" maxlength="200" placeholder="Teléfono, correo, web"></div>
+      <div class="field"><label for="pr-logo">Logotipo</label><input id="pr-logo" type="file" accept="image/png,image/jpeg,image/webp,image/svg+xml"></div>
+      <button type="button" class="text-btn" id="logo-remove" onclick="removeLogo()" hidden>Quitar logotipo</button>
+      <p class="field-error" id="logo-error" role="alert"></p>
+      <div class="field"><label for="pr-terms">Condiciones</label><textarea id="pr-terms" rows="4" maxlength="1500"></textarea></div>
+    </form>
+    <article class="sheet" id="sheet"></article>
+  </div>
 </section>
 
-<!-- ── FOOTER ─────────────────────────────────────────────────────────────── -->
 <footer class="app-footer">
-  <strong>Disclaimer:</strong> Este plan es orientativo y generado automáticamente.
-  Los locales y restaurantes proceden de OpenStreetMap y pueden estar desactualizados.
-  <strong>Nada aquí constituye una reserva real.</strong>
-  Verifica disponibilidad directamente con cada proveedor.<br>
-  Datos © OpenStreetMap contributors (ODbL) · LLM: Ollama local
+  <div class="wrap">Plan orientativo, sin ninguna reserva hecha. Datos de lugares: © colaboradores de OpenStreetMap (ODbL).</div>
 </footer>
 
 <script src="/static/vendor/leaflet/leaflet.js"></script>

@@ -351,7 +351,7 @@ class Services(unittest.IsolatedAsyncioTestCase):
     async def test_overpass_failure_is_not_cached(self):
         element = osm("Sala", amenity="events_venue")
         mock, calls = http_returns(
-            places, httpx.Response(504), httpx.ConnectError("x"),
+            places, httpx.Response(503), httpx.ConnectError("x"),
             httpx.Response(200, json={"elements": [element]}))
         with mock:
             with self.assertRaises(places.PlacesUnavailable):
@@ -364,6 +364,15 @@ class Services(unittest.IsolatedAsyncioTestCase):
         with mock, self.assertRaises(places.PlacesUnavailable):
             await places.search_restaurants(1, 1)
         self.assertEqual(len(calls), 1)
+
+    async def test_busy_server_gets_the_wait_it_asks_for(self):
+        for status in (429, 504):
+            client, calls = http_returns(
+                places, httpx.Response(status), httpx.Response(200, json={"elements": []}))
+            with client, patch.object(places.asyncio, "sleep", AsyncMock()) as sleep:
+                await places._run_query("x")
+            sleep.assert_awaited_once_with(places._BUSY_DELAY)
+            self.assertEqual(len(calls), 2)
 
     async def test_overpass_error_inside_200(self):
         bad = {"elements": [], "remark": "runtime error: Query timed out"}
@@ -500,7 +509,8 @@ class Api(unittest.TestCase):
         page = self.client.get("/").text
         self.assertNotRegex(page, r'(?:src|href)="https?://')
         for path in ("app.css", "app.js", "edit.js", "proposal.js",
-                     "vendor/leaflet/leaflet.js", "vendor/leaflet/leaflet.css", "vendor/fonts/inter.woff2"):
+                     "vendor/leaflet/leaflet.js", "vendor/leaflet/leaflet.css",
+                     "vendor/fonts/libre-franklin.woff2", "icon.svg"):
             self.assertIn(self.client.get(f"/static/{path}").status_code, (200,), path)
 
     def test_invalid_requests(self):

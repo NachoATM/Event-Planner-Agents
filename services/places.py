@@ -39,7 +39,7 @@ _PLACES_CACHE: dict[str, tuple[list, float]] = {}
 _PLACES_CACHE_TTL = 1800  # 30 minutes
 _OVERPASS_MAX_RETRIES = 2
 _RETRY_DELAY = 1.5  # segundos entre intentos
-_BUSY_DELAY = 6  # si Overpass pide bajar el ritmo (429)
+_BUSY_DELAY = 10  # la espera que pide Overpass cuando está saturado (429 o 504)
 
 
 class PlacesUnavailable(Exception):
@@ -137,7 +137,7 @@ async def _run_query(query: str) -> list[dict]:
                 status = exc.response.status_code
                 if status != 429 and status < 500:
                     break  # Error permanente: repetir la misma query no ayuda
-                if status == 429:
+                if status in (429, 504):
                     delay = _BUSY_DELAY
             if attempt < _OVERPASS_MAX_RETRIES:
                 await asyncio.sleep(delay)

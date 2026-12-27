@@ -30,9 +30,27 @@ function saveBrand() {
   }
 }
 
+/* Lo propio de cada propuesta se guarda con el plan; la marca, aparte */
+const PROPOSAL_FIELDS = ["pr-client", "pr-title", "pr-intro"];
+const PROPOSAL_CHECKS = ["pr-show-agenda", "pr-show-costs"];
+
+function readProposal() {
+  return Object.fromEntries([
+    ...PROPOSAL_FIELDS.map(id => [id, byId(id).value]),
+    ...PROPOSAL_CHECKS.map(id => [id, byId(id).checked]),
+    ["autoTitle", autoTitle],
+  ]);
+}
+
+function writeProposal(values) {
+  for (const id of PROPOSAL_FIELDS) byId(id).value = values[id];
+  for (const id of PROPOSAL_CHECKS) byId(id).checked = values[id];
+  autoTitle = values.autoTitle;
+}
+
 /* Un plan nuevo suele ser para otro cliente: no se arrastra nada del anterior */
 function resetProposal() {
-  for (const id of ["pr-client", "pr-title", "pr-intro"]) byId(id).value = "";
+  writeProposal({ "pr-client": "", "pr-title": "", "pr-intro": "", "pr-show-agenda": true, "pr-show-costs": true, autoTitle: "" });
 }
 
 async function openProposal() {
@@ -60,7 +78,7 @@ function closeProposal() {
   document.body.classList.remove("proposal-mode");
   byId("proposal").hidden = true;
   document.title = pageTitle;
-  leafletMap?.invalidateSize();
+  onPlanShown();
   byId("proposal-btn").focus();
 }
 
@@ -92,6 +110,7 @@ function onProposalInput() {
   brand.contact = byId("pr-contact").value.trim();
   brand.terms = byId("pr-terms").value.trim();
   saveBrand();
+  savePlan();
   renderProposal();
 }
 
@@ -101,7 +120,7 @@ function scheduleHtml(text) {
   const time = String.raw`\d{1,2}[:.]\d{2}(?:\s*h)?`;
   const timed = new RegExp(`^[^\\p{L}\\d]*(${time}(?:\\s*[-–—]\\s*${time})?)[\\s—–:-]+(.+)$`, "u");
   const rows = text.split("\n").map(line => line.trim())
-    .filter(line => line && !/^PROGRAMA — | invitados$/.test(line))
+    .filter(line => line && !/^Programa(:| —) | invitados$/i.test(line))
     .map(line => {
       const match = line.match(timed);
       return match
@@ -157,13 +176,13 @@ function renderProposal() {
     ${client ? `<p class="sheet-client">Para ${escHtml(client)}</p>` : ""}
     ${intro ? `<p class="sheet-text">${escHtml(intro)}</p>` : ""}
     <dl class="sheet-facts">
-      <div><dt>Fecha</dt><dd>${escHtml(b.date)}</dd></div>
+      <div><dt>Fecha</dt><dd>${escHtml(capitalize(b.date))}</dd></div>
       <div><dt>Zona</dt><dd>${escHtml(b.city)}</dd></div>
       <div><dt>Invitados</dt><dd>${fmtNum(b.guests)}</dd></div>
-      <div><dt>Estilo</dt><dd>${escHtml(b.style)}</dd></div>
+      <div><dt>Estilo</dt><dd>${escHtml(capitalize(b.style))}</dd></div>
     </dl>
-    ${needs.length ? `<p class="sheet-needs">Has pedido: ${escHtml(needs.join(", "))}.</p>` : ""}
-    ${places ? `<section><h2>Dónde y con quién</h2><div class="sheet-places">${places}</div></section>` : ""}
+    ${needs.length ? `<p class="sheet-needs">Requisitos: ${escHtml(needs.join(", "))}.</p>` : ""}
+    ${places ? `<section><h2>Local y catering</h2><div class="sheet-places">${places}</div></section>` : ""}
     ${byId("pr-show-agenda").checked ? `<section><h2>Programa</h2>${scheduleHtml(plan.texts.agenda.text)}</section>` : ""}
     <section class="keep"><h2>Presupuesto</h2>${costsHtml(byId("pr-show-costs").checked)}</section>
     <footer class="sheet-foot">
@@ -185,15 +204,15 @@ function renderChecks(client) {
     costs.catering.estimated && "El precio del catering es una estimación.",
     !plan.withinBudget && `El total supera el presupuesto del cliente (${eur(brief.budget)}).`,
     !plan.selected.venue && "No hay local elegido.",
-    brief.assumed.length && "La ficha tiene datos supuestos sin confirmar.",
+    brief.assumed.length && "Hay datos supuestos sin confirmar.",
     brief.date === "fecha por determinar" && "Falta la fecha.",
     byId("pr-show-agenda").checked && plan.texts.agenda.basis !== textBasis() && "El programa puede estar desfasado.",
     !brand.name && "Falta el nombre de tu negocio.",
     !client && "Falta el nombre del cliente.",
   ].filter(Boolean);
   byId("pr-checks").innerHTML = checks.length
-    ? `<p class="vs-title">Antes de enviarla</p><ul>${checks.map(c => `<li>${escHtml(c)}</li>`).join("")}</ul>`
-    : `<p class="checks-ok">✓ Sin avisos pendientes en la propuesta.</p>`;
+    ? `<h2>Antes de enviarla</h2><ul>${checks.map(c => `<li>${escHtml(c)}</li>`).join("")}</ul>`
+    : `<p class="note">Nada pendiente antes de enviarla.</p>`;
 }
 
 byId("proposal-form").addEventListener("input", e => {
@@ -201,3 +220,5 @@ byId("proposal-form").addEventListener("input", e => {
 });
 byId("proposal-form").addEventListener("submit", e => { e.preventDefault(); window.print(); });
 byId("pr-logo").addEventListener("change", loadLogo);
+
+restorePlan();  // último plan guardado: necesita todo lo anterior ya cargado

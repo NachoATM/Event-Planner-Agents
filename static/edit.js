@@ -8,6 +8,9 @@ let optionsPromise = null;   // tipos de evento y requisitos, se piden una vez
 let updateTimer = null;
 let updateSeq = 0;           // descarta respuestas que llegan tarde
 
+const SAVED_KEY = "event-planner.plan";
+const SAVED_VERSION = 1;
+
 const TEXTS = {
   agenda:     { content: "agenda-content", sub: "agenda-sub" },
   invitation: { content: "invite-content", sub: "invite-sub" },
@@ -40,6 +43,8 @@ async function openPlan(data, keepEdits) {
   };
   plan = {
     options,
+    coords: data.coords,
+    warnings: data.warnings,
     brief: data.brief,
     places: {
       venue: [...own("venue"), ...data.venues],
@@ -69,17 +74,90 @@ async function openPlan(data, keepEdits) {
   plan.touched = Boolean(previous);
   if (!previous) resetProposal();
 
+  renderPlan();
+  if (previous) await updatePlan();
+  else savePlan();
+}
+
+function renderPlan() {
+  setView("plan");
   closeBriefForm();
   renderBriefCard();
   renderPlaces("venue");
   renderPlaces("caterer");
   renderBudgetForm();
-  renderTotals();
   renderText("agenda");
   renderText("invitation");
   renderValidation(plan.validation);
   setPlanStatus("");
-  if (previous) await updatePlan();
+  renderMap();
+}
+
+/* Con la vista oculta no se puede medir: se ajusta al volver a mostrarla */
+function onPlanShown() {
+  Object.values(TEXTS).forEach(t => fitHeight(byId(t.content)));
+  leafletMap?.invalidateSize();
+}
+
+/* ── Último plan, guardado en este navegador ────────────────── */
+
+function savePlan() {
+  const { options, ...data } = plan;
+  const perRole = build => ({ venue: build("venue"), caterer: build("caterer") });
+  const saved = {
+    version: SAVED_VERSION,
+    plan: {
+      ...data,
+      selected: perRole(role => plan.places[role].indexOf(plan.selected[role])),
+      prices: perRole(role => [...plan.prices[role]]),
+    },
+    proposal: readProposal(),
+  };
+  const note = byId("save-note");
+  try {
+    localStorage.setItem(SAVED_KEY, JSON.stringify(saved));
+    note.textContent = "Guardado en este navegador hasta que prepares otro plan.";
+  } catch {
+    note.textContent = "Este navegador no permite guardar el plan: se perderá al recargar la página.";
+  }
+}
+
+async function restorePlan() {
+  let raw = null;
+  try { raw = localStorage.getItem(SAVED_KEY); } catch { /* almacenamiento bloqueado */ }
+  if (!raw) return;
+  try {
+    const saved = JSON.parse(raw);
+    if (saved.version !== SAVED_VERSION) return;
+    const options = await getOptions();
+    if (document.body.dataset.view !== "form") return;  // ya se está preparando otro
+    const perRole = build => ({ venue: build("venue"), caterer: build("caterer") });
+    const data = saved.plan;
+    plan = {
+      ...data,
+      options,
+      selected: perRole(role => data.places[role][data.selected[role]] || null),
+      prices: perRole(role => new Map(data.prices[role])),
+    };
+    writeProposal(saved.proposal);
+    renderPlan();
+    savePlan();
+  } catch (err) {
+    console.error(err);
+    plan = null;
+    setView("form");
+    showGlobalError("No se ha podido recuperar el último plan. Recarga la página para volver a intentarlo.");
+  }
+}
+
+function deletePlan() {
+  if (!confirm("Se borrará este plan de este navegador. ¿Continuar?")) return;
+  clearTimeout(updateTimer);
+  updateSeq++;
+  try { localStorage.removeItem(SAVED_KEY); } catch { /* almacenamiento bloqueado */ }
+  plan = null;
+  resetProposal();
+  openForm();
 }
 
 const needLabels = keys => keys.map(k => plan.options.needs[k]).filter(Boolean);
@@ -103,6 +181,7 @@ function planPayload() {
 
 function scheduleUpdate(delay = 350) {
   plan.touched = true;
+  savePlan();
   clearTimeout(updateTimer);
   updateTimer = setTimeout(updatePlan, delay);
 }
@@ -131,6 +210,7 @@ async function updatePlan() {
     renderTotals();
     renderValidation(plan.validation);
     setPlanStatus("");
+    savePlan();
     return true;
   } catch (err) {
     if (seq !== updateSeq) return true;
@@ -176,21 +256,17 @@ function setPlanStatus(message, isError = false) {
 
 function renderBriefCard() {
   const b = plan.brief;
-  const chip = (field, label, value) => {
-    const assumed = b.assumed.includes(field);
-    return `<span class="chip${assumed ? " chip-assumed" : ""}">
-      <span class="chip-label">${label}</span> ${escHtml(value)}${assumed ? " <em>supuesto</em>" : ""}</span>`;
-  };
-  byId("brief-chips").innerHTML = `
-    ${chip("event_type", "Tipo", eventLabel())}
-    ${chip("city", "Zona", b.city)}
-    ${chip("guests", "Invitados", fmtNum(b.guests))}
-    ${chip("budget", "Presupuesto", eur(b.budget))}
-    ${chip("date", "Fecha", b.date)}
-    ${chip("style", "Estilo", b.style)}
-    ${b.needs.length ? chip("needs", "Requisitos", needLabels(b.needs).join(", ")) : ""}`;
+  const label = eventLabel();
+  byId("plan-title").textContent = `${capitalize(label)} en ${b.city}`;
+  const fact = (field, name, value) => `<div><dt>${name}</dt><dd>${escHtml(capitalize(String(value)))}${b.assumed.includes(field) ? " <em>(supuesto)</em>" : ""}</dd></div>`;
+  byId("brief-facts").innerHTML = `
+    ${fact("date", "Fecha", b.date)}
+    ${fact("guests", "Invitados", fmtNum(b.guests))}
+    ${fact("budget", "Presupuesto", eur(b.budget))}
+    ${fact("style", "Estilo", b.style)}
+    ${b.needs.length ? fact("needs", "Requisitos", needLabels(b.needs).join(", ")) : ""}`;
   byId("assumed-note").textContent = b.assumed.length
-    ? "Los datos supuestos no estaban en tu texto. Edita la ficha para confirmarlos."
+    ? "Los datos supuestos no estaban en el texto. Edítalos o guárdalos tal cual para confirmarlos."
     : "";
 }
 
@@ -198,7 +274,7 @@ function openBriefForm() {
   const b = plan.brief;
   const { event_types: types, needs } = plan.options;
   byId("ed-type").innerHTML = Object.entries(types)
-    .map(([key, label]) => `<option value="${key}">${escHtml(label)}</option>`).join("");
+    .map(([key, label]) => `<option value="${key}">${escHtml(capitalize(label))}</option>`).join("");
   byId("ed-type").value = b.event_type;
   byId("ed-city").value = b.city;
   byId("ed-guests").value = b.guests;
@@ -207,7 +283,7 @@ function openBriefForm() {
   byId("ed-style").value = b.style;
   byId("ed-needs").innerHTML = Object.entries(needs).map(([key, label]) => `
     <label class="check"><input type="checkbox" value="${key}"${b.needs.includes(key) ? " checked" : ""}>
-      ${escHtml(label)}</label>`).join("");
+      ${escHtml(capitalize(label))}</label>`).join("");
   byId("brief-form").hidden = false;
   byId("edit-brief-btn").hidden = true;
   byId("ed-type").focus();
@@ -253,16 +329,26 @@ async function saveBriefForm(event) {
 
 /* ── Locales y catering ─────────────────────────────────────── */
 
+/* OpenStreetMap guarda el tipo de cocina en inglés; lo que no esté aquí se muestra tal cual */
+const CUISINES = {
+  mediterranean: "mediterránea", spanish: "española", regional: "regional", local: "local", tapas: "tapas",
+  seafood: "marisco", fish: "pescado", international: "internacional", italian: "italiana", grill: "parrilla",
+  barbecue: "barbacoa", "steak house": "carnes", basque: "vasca", japanese: "japonesa", asian: "asiática",
+  french: "francesa", mexican: "mexicana", vegetarian: "vegetariana", rice: "arroces", paella: "paella",
+};
+const cuisineLabel = value => value
+  ? `cocina ${value.split(/[;,]/).map(c => CUISINES[c.trim()] || c.trim()).join(", ")}` : "";
+
 const PLACE_UI = {
   venue: {
     list: "venues-list", none: "Sin local",
     empty: "OpenStreetMap no tiene locales adecuados en esta zona. Escribe uno que conozcas o prueba con una ciudad cercana.",
-    details: p => [p.type, p.capacity && p.capacity !== "N/D" ? `Aforo: ${p.capacity}` : "Aforo sin confirmar"],
+    details: p => [p.type, p.capacity && p.capacity !== "N/D" ? `aforo ${p.capacity}` : "aforo sin confirmar"],
   },
   caterer: {
     list: "restaurants-list", none: "Sin decidir",
     empty: "No se han encontrado opciones de catering con contacto. Escribe una que conozcas.",
-    details: p => [p.type, p.cuisine],
+    details: p => [p.type, cuisineLabel(p.cuisine)],
   },
 };
 
@@ -277,8 +363,8 @@ function renderPlaces(role) {
   }
   places.forEach((p, i) => list.appendChild(placeCard(role, p, i, ui.details(p))));
   const none = document.createElement("label");
-  none.className = "place-none";
-  none.innerHTML = `<input type="radio" name="pick-${role}"${plan.selected[role] ? "" : " checked"}> ${ui.none}`;
+  none.className = "place";
+  none.innerHTML = `<input type="radio" name="pick-${role}"${plan.selected[role] ? "" : " checked"}> <span>${ui.none}</span>`;
   none.querySelector("input").addEventListener("change", () => selectPlace(role, null));
   list.appendChild(none);
 }
@@ -287,22 +373,21 @@ function placeCard(role, p, index, details) {
   const selected = plan.selected[role] === p;
   const meta = [
     ...details,
-    p.distance_km != null ? `a ${p.distance_km.toLocaleString("es-ES")} km del centro` : "",
     p.address,
-    p.phone,
+    p.phone?.replaceAll(" ", "\u00a0"),
   ].filter(Boolean);
   const card = document.createElement("div");
-  card.className = `place-card${selected ? " is-selected" : ""}`;
+  card.className = `place${selected ? " is-selected" : ""}`;
   card.innerHTML = `
-    <label class="place-pick">
-      <input type="radio" name="pick-${role}" id="pick-${role}-${index}"${selected ? " checked" : ""}>
-      <span class="place-name">${escHtml(p.name)}</span>
-    </label>
-    <div class="place-meta">${meta.map(m => `<span>${escHtml(m)}</span>`).join("")}</div>
-    ${p.needs_met?.length ? `<div class="place-needs">✓ ${escHtml(needLabels(p.needs_met).join(", "))}</div>` : ""}
+    <input type="radio" name="pick-${role}" id="pick-${role}-${index}"${selected ? " checked" : ""}>
+    <label for="pick-${role}-${index}">${escHtml(p.name)}</label>
+    <span class="place-distance">${p.distance_km != null ? `${p.distance_km.toLocaleString("es-ES")}\u00a0km` : ""}</span>
+    <div class="place-meta">${escHtml(meta.join(", "))}
+      ${p.needs_met?.length ? `<span class="place-needs">Consta: ${escHtml(needLabels(p.needs_met).join(", "))}</span>` : ""}
+    </div>
     <div class="place-links">
-      ${p.website ? `<a class="place-osm" href="${escHtml(p.website)}" target="_blank" rel="noopener noreferrer">Web ↗</a>` : ""}
-      ${p.osm_url ? `<a class="place-osm" href="${escHtml(p.osm_url)}" target="_blank" rel="noopener noreferrer">Ver en OpenStreetMap ↗</a>` : ""}
+      ${p.website ? `<a href="${escHtml(p.website)}" target="_blank" rel="noopener noreferrer" aria-label="Web de ${escHtml(p.name)}">Web</a>` : ""}
+      ${p.osm_url ? `<a href="${escHtml(p.osm_url)}" target="_blank" rel="noopener noreferrer" aria-label="${escHtml(p.name)} en OpenStreetMap">Ficha</a>` : ""}
     </div>`;
   card.querySelector("input").addEventListener("change", () => selectPlace(role, p));
   return card;
@@ -311,9 +396,10 @@ function placeCard(role, p, index, details) {
 function selectPlace(role, place) {
   plan.selected[role] = place;
   plan.picked[role] = true;
-  byId(PLACE_UI[role].list).querySelectorAll(".place-card").forEach((card, i) =>
+  byId(PLACE_UI[role].list).querySelectorAll(".place").forEach((card, i) =>
     card.classList.toggle("is-selected", plan.places[role][i] === place));
   renderBudgetForm();
+  drawMarkers();
   scheduleUpdate(0);
 }
 
@@ -349,16 +435,16 @@ function renderBudgetForm() {
     </div>`;
   const provider = (role, label) => {
     const name = plan.selected[role]?.name;
-    return `${label}${name ? `<small>${escHtml(name)}</small>` : ""}<small class="cost-flag"></small>`;
+    return `${label}${name ? ` <span class="cost-name">${escHtml(name)}</span>` : ""}`;
   };
 
   byId("cost-rows").innerHTML =
-    row("venue", provider("venue", "Local"), priceOf("venue"), "Tu tarifa")
-    + row("caterer", provider("caterer", "Catering"), priceOf("caterer"), "Tu tarifa")
+    row("venue", provider("venue", "Local"), priceOf("venue"), "")
+    + row("caterer", provider("caterer", "Catering"), priceOf("caterer"), "")
     + plan.extras.map((e, i) => row(
         `extra-${i}`,
-        `<input class="cost-label" type="text" maxlength="80" value="${escHtml(e.label)}" placeholder="Ej: DJ, flores, transporte" aria-label="Concepto">`,
-        e, "0", `<button type="button" class="link-btn" data-remove="${i}" aria-label="Quitar concepto">Quitar</button>`,
+        `<input class="cost-label" type="text" maxlength="80" value="${escHtml(e.label)}" placeholder="DJ, flores, transporte" aria-label="Concepto">`,
+        e, "0", `<button type="button" class="text-btn" data-remove="${i}" aria-label="Quitar concepto">Quitar</button>`,
       )).join("");
   byId("contingency").value = plan.contingency;
   renderTotals();
@@ -403,8 +489,7 @@ function renderTotals() {
   const setProvider = (id, line) => {
     const el = rowEl(id);
     el.querySelector(".cost-total").textContent = eur(line.total);
-    el.querySelector(".cost-flag").textContent = line.estimated
-      ? `Estimado: ${eur(line.amount)} por persona` : "";
+    el.querySelector(".cost-amount").placeholder = line.estimated ? fmtNum(line.amount) : "";
   };
   setProvider("venue", costs.venue);
   setProvider("caterer", costs.catering);
@@ -416,15 +501,16 @@ function renderTotals() {
   byId("plan-total").textContent = eur(total);
   byId("plan-budget").textContent = eur(brief.budget);
 
-  const pct = brief.budget > 0 ? total / brief.budget * 100 : (total > 0 ? 101 : 0);
-  const fill = byId("budget-fill");
-  fill.className = `budget-bar-fill ${pct <= 80 ? "bar-green" : pct <= 100 ? "bar-yellow" : "bar-red"}`;
-  fill.style.width = `${Math.min(pct, 100)}%`;
-  const verdict = byId("budget-verdict");
-  verdict.className = `budget-verdict ${plan.withinBudget ? "verdict-ok" : "verdict-bad"}`;
-  verdict.textContent = plan.withinBudget
-    ? `✓ Entra en el presupuesto. Quedan ${eur(brief.budget - total)}.`
-    : `✗ Supera el presupuesto en ${eur(total - brief.budget)}.`;
+  const diff = eur(Math.abs(brief.budget - total));
+  byId("budget-diff-label").textContent = plan.withinBudget ? "Disponible" : "Exceso";
+  byId("budget-diff").textContent = diff;
+  byId("budget-diff").classList.toggle("is-over", !plan.withinBudget);
+
+  const estimated = costs.venue.estimated || costs.catering.estimated;
+  byId("summary-label").textContent = estimated ? "Total estimado" : "Total";
+  byId("summary-total").textContent = eur(total);
+  byId("summary-diff").textContent = plan.withinBudget ? `Quedan ${diff}` : `${diff} por encima del presupuesto`;
+  byId("summary-diff").classList.toggle("is-over", !plan.withinBudget);
 }
 
 /* ── Textos ─────────────────────────────────────────────────── */
@@ -434,10 +520,10 @@ function renderText(kind) {
   const area = byId(TEXTS[kind].content);
   if (area.value !== t.text) area.value = t.text;
   fitHeight(area);
-  let status = t.edited ? "Editado por ti"
-    : t.source === "llm" ? "Redactado por el modelo local"
-    : "Plantilla general: revísala antes de usarla";
-  if (t.basis !== textBasis()) status += " · Has cambiado datos del plan: revisa el texto o regenéralo";
+  let status = t.edited ? "Editado por ti."
+    : t.source === "llm" ? "Redactado por el modelo local. Revísalo antes de usarlo."
+    : "Plantilla general. Revísala antes de usarla.";
+  if (t.basis !== textBasis()) status += " El plan ha cambiado desde entonces: actualiza el texto o regenéralo.";
   byId(TEXTS[kind].sub).textContent = status;
 }
 
@@ -463,6 +549,7 @@ function onTextInput(kind) {
   plan.touched = true;
   t.basis = textBasis();
   renderText(kind);
+  savePlan();
 }
 
 async function regenerateText(kind, btn) {
@@ -479,6 +566,7 @@ async function regenerateText(kind, btn) {
       plan.texts[kind] = { text: result.text, source: result.source, basis };
       renderText(kind);
       setPlanStatus("");
+      savePlan();
     }
   } catch (err) {
     setPlanStatus(err.message, true);

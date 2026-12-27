@@ -77,6 +77,17 @@ def _agent_data(name: str, state: EventState) -> dict:
     return {}
 
 
+def _done_message(name: str, state: EventState) -> str:
+    """Resultado de un paso, en palabras del usuario."""
+    if name in ("venue", "catering"):
+        count = len(state.venues if name == "venue" else state.restaurants)
+        return f"{count} {'opción encontrada' if count == 1 else 'opciones encontradas'}"
+    if name == "cost":
+        return f"{eur(state.total_cost)} de {eur(state.brief.budget)}"
+    source = state.agenda_source if name == "agenda" else state.invitation_source
+    return "Redactado con IA local" if source == "llm" else "Hecho con una plantilla"
+
+
 def _full_state(state: EventState) -> dict:
     """Serialización completa del estado para el evento 'complete'."""
     return {
@@ -159,10 +170,10 @@ class Orchestrator:
         deadline = time.monotonic() + PIPELINE_TIMEOUT
 
         # ── 0. Señal de inicio ───────────────────────────────────────────────
-        yield _step("orchestrator", "running", {}, "Orquestador iniciado")
+        yield _step("orchestrator", "running", {}, "Preparando el plan")
 
         # ── 1. Parsing del brief ─────────────────────────────────────────────
-        yield _step("parser", "running", {}, "Analizando brief (LLM + regex)…")
+        yield _step("parser", "running", {}, "Leyendo la descripción…")
         try:
             brief = brief or await parse_brief(
                 raw_text, city_override=city, date_override=date,
@@ -172,9 +183,8 @@ class Orchestrator:
             yield _error(str(exc), field=exc.field)
             return
         parser_msg = (
-            f"{event_type(brief.event_type).label.capitalize()} · "
-            f"{brief.city or 'zona sin identificar'} · {brief.guests} inv. · "
-            f"{eur(brief.budget)} · {brief.date} · estilo {brief.style}"
+            f"{event_type(brief.event_type).label.capitalize()} en {brief.city or 'zona sin identificar'}, "
+            f"{brief.guests} invitados, {eur(brief.budget)}, {brief.date}, estilo {brief.style}"
         )
         yield _step("parser", "done", _brief_dict(brief), parser_msg)
 
@@ -186,7 +196,7 @@ class Orchestrator:
             return
 
         # ── 2. Geocodificación ───────────────────────────────────────────────
-        yield _step("geocoder", "running", {}, f"Geocodificando '{brief.city}'…")
+        yield _step("geocoder", "running", {}, f"Buscando {brief.city} en el mapa…")
         try:
             lat, lon = await geocoding.geocode_city(brief.city)
         except geocoding.GeocodingError as exc:
@@ -196,7 +206,7 @@ class Orchestrator:
         yield _step(
             "geocoder", "done",
             {"lat": round(lat, 4), "lon": round(lon, 4)},
-            f"Coordenadas: {lat:.4f}°N, {lon:.4f}°E",
+            f"{brief.city}, situada en el mapa",
         )
 
         # ── 3. Agentes especialistas ─────────────────────────────────────────
@@ -208,7 +218,7 @@ class Orchestrator:
                 async with asyncio.timeout(limit):
                     state = await agent.run(state)
                 yield _step(agent.name, "done", _agent_data(agent.name, state),
-                            f"Agente '{agent.name}' completado")
+                            _done_message(agent.name, state))
             except TimeoutError:
                 logger.warning("Agente '%s': agotados sus %.0f s", agent.name, limit)
                 agent.fallback(state)
@@ -223,7 +233,7 @@ class Orchestrator:
                 # Continuamos con el siguiente agente — degradación parcial
 
         # ── 4. Agente Crítico ────────────────────────────────────────────────
-        yield _step("critic", "running", {}, "Validando coherencia del plan…")
+        yield _step("critic", "running", {}, "Comprobando presupuesto, aforo y requisitos…")
         state = await CriticAgent().run(state)
         yield _step(
             "critic", "done",

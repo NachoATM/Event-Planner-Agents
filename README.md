@@ -179,13 +179,13 @@ json
 
 1. Escribe o pega los detalles de tu evento en el cuadro de texto principal.
 2. (*Opcional*) Indica la zona y la fecha en sus campos. Si los rellenas, tienen prioridad sobre el texto; la zona es obligatoria en uno de los dos sitios.
-3. Presiona **"Planificar evento"** (o usa el atajo `Ctrl + Enter`).
-4. **Línea de tiempo en vivo:** Verás cómo cada agente se ilumina en tiempo real mientras procesa la información mediante Server-Sent Events (SSE).
+3. Presiona **"Preparar plan"** (o usa el atajo `Ctrl + Enter`).
+4. **Progreso en vivo:** cada paso se muestra al momento mediante Server-Sent Events (SSE). Al terminar, el detalle queda plegado al final del plan.
 5. Explora los locales mapeados sobre el visor interactivo de **Leaflet**.
 6. **Ajusta el plan:** corrige la ficha, elige local y catering (o escribe los tuyos), pon tus tarifas reales, añade conceptos y edita los textos. El total y la validación se recalculan al momento.
 7. **Prepara la propuesta:** añade cliente, nombre de tu negocio y logotipo, y guárdala como PDF desde la ventana de impresión del navegador.
 
-> El servidor no guarda planes: si recargas la página, el plan se pierde. Los datos de tu negocio se recuerdan solo en tu navegador.
+> El servidor no guarda nada. El último plan y los datos de tu negocio se guardan solo en tu navegador; al preparar otro plan, el anterior se sustituye. Puedes borrarlo con **"Borrar este plan"**.
 
 ### 💻 Desde la API (Terminal)
 
@@ -259,10 +259,10 @@ event-planner-agents/
 ├── static/                  # Frontend de la aplicación
 │   ├── index.html           # Estructura de la página
 │   ├── app.css              # Estilos, incluida la impresión de la propuesta
-│   ├── app.js               # Formulario, progreso, mapa y validación
-│   ├── edit.js              # Plan editable: ficha, lugares, costes y textos
+│   ├── app.js               # Vistas, formulario, progreso, mapa y revisión
+│   ├── edit.js              # Plan editable y su guardado en el navegador
 │   ├── proposal.js          # Propuesta para el cliente
-│   └── vendor/              # Leaflet y tipografías, con sus licencias
+│   └── vendor/              # Leaflet y tipografía, con sus licencias
 ├── tests/                   # Pruebas automáticas sin red ni Ollama
 ├── logs/                    # Registro rotativo de auditoría técnica del sistema
 └── docs/                    # Documentación del sistema

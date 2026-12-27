@@ -6,40 +6,50 @@ const EXAMPLE_BRIEF =
   "presupuesto máximo de 15.000 €, estilo rústico. Me gustaría un espacio con jardín " +
   "y catering incluido si es posible.";
 
-const AGENT_LABELS = {
-  orchestrator: { icon: "◈", label: "Orquestador"   },
-  parser:       { icon: "⊙", label: "Analizador"    },
-  geocoder:     { icon: "◎", label: "Geocodificador" },
-  venue:        { icon: "⊞", label: "Ag. Local"     },
-  catering:     { icon: "⊟", label: "Ag. Catering"  },
-  cost:         { icon: "⊠", label: "Ag. Costes"    },
-  agenda:       { icon: "⊡", label: "Ag. Agenda"    },
-  guests:       { icon: "⊢", label: "Ag. Invitados" },
-  critic:       { icon: "✓", label: "Ag. Crítico"   },
+/* Nombre de cada paso en la lista y mientras está en curso */
+const STEPS = {
+  parser:   ["Leer tu mensaje", "Leyendo tu mensaje"],
+  geocoder: ["Situar la zona", "Situando la zona"],
+  venue:    ["Buscar locales", "Buscando locales"],
+  catering: ["Buscar catering", "Buscando catering"],
+  cost:     ["Calcular el presupuesto", "Calculando el presupuesto"],
+  agenda:   ["Preparar el programa", "Preparando el programa"],
+  guests:   ["Redactar la invitación", "Redactando la invitación"],
+  critic:   ["Revisar el plan", "Revisando el plan"],
 };
 
 const SERVICE_DOWN_HTML =
-  `<p class="no-results">OpenStreetMap no responde ahora mismo. Vuelve a generar el plan en unos minutos.</p>`;
+  `<p class="no-results">OpenStreetMap no responde ahora mismo. Escribe uno que conozcas o vuelve a preparar el plan en unos minutos.</p>`;
 
 let leafletMap = null;
+let markerLayer = null;
 
 /* ============================================================
-   CHEQUEO DE OLLAMA AL CARGAR
+   VISTAS: "form" (descripción), "busy" (preparando) y "plan"
    ============================================================ */
-async function checkOllama() {
+function setView(view) {
+  document.body.dataset.view = view;
+  document.getElementById("back-to-plan").hidden = !plan;
+  if (view === "plan") onPlanShown();
+}
+
+function openForm() {
+  clearError();
+  setView("form");
+  scrollTo(0, 0);
+  document.getElementById("brief").focus();
+}
+
+/* Indica si los textos los redactará la IA local o saldrán de plantillas */
+async function checkTextMode() {
+  const el = document.getElementById("text-mode");
   try {
-    const res = await fetch("/health");
-    const data = await res.json();
-    const badge = document.getElementById("ollama-badge");
-    if (data.ollama_available) {
-      badge.textContent = `Ollama ✓  ${data.model}`;
-      badge.className = "status-badge ok";
-    } else {
-      badge.textContent = `Ollama offline · fallback activo`;
-      badge.className = "status-badge fail";
-    }
+    const data = await (await fetch("/health")).json();
+    el.textContent = data.ollama_available
+      ? `El programa y la invitación se redactan con el modelo ${data.model}.`
+      : "El programa y la invitación salen de plantillas. Para redactarlos a medida, arranca Ollama en este equipo.";
   } catch {
-    document.getElementById("ollama-badge").textContent = "Estado desconocido";
+    el.textContent = "";
   }
 }
 
@@ -74,7 +84,7 @@ async function startPlan(details = null) {
   }
 
   const before = plan;
-  resetUI();
+  startProgress();
   setLoading(true);
   let finished = false; // true al recibir "complete" o "error"
 
@@ -131,9 +141,11 @@ async function startPlan(details = null) {
       : "No se ha podido conectar con el servidor. Comprueba que la aplicación está en marcha y vuelve a intentarlo.");
   } finally {
     setLoading(false);
-    stopPulse();
-    // Si la nueva búsqueda falla, el plan anterior sigue disponible
-    if (before && plan === before) showPreviousPlan(Boolean(details));
+    if (plan === before) {
+      showFailure(Boolean(details));
+    } else if (document.getElementById("error-box").textContent) {  // plan nuevo, mostrado a medias
+      setPlanStatus(document.getElementById("error-box").textContent, true);
+    }
   }
 }
 
@@ -142,7 +154,7 @@ async function startPlan(details = null) {
    ============================================================ */
 async function handleEvent(evt, keepEdits) {
   if (evt.type === "step") {
-    renderTimelineStep(evt);
+    renderStep(evt);
   } else if (evt.type === "complete") {
     await renderResults(evt.data, keepEdits);
   } else if (evt.type === "error") {
@@ -151,70 +163,64 @@ async function handleEvent(evt, keepEdits) {
 }
 
 /* ============================================================
-   TIMELINE — un paso por evento SSE
+   PROGRESO — un paso por evento SSE
    ============================================================ */
-function renderTimelineStep(evt) {
-  document.getElementById("orch-section").style.display = "";
-  const timeline = document.getElementById("timeline");
-
-  // Buscar si ya existe un paso de este agente (actualizar en lugar de duplicar)
-  let existing = document.getElementById(`step-${evt.agent}`);
-
-  if (!existing) {
-    existing = document.createElement("div");
-    existing.id = `step-${evt.agent}`;
-    existing.className = `tl-step agent-${evt.agent} status-${evt.status}`;
-    existing.style.animationDelay = "0ms";
-    timeline.appendChild(existing);
-  } else {
-    existing.className = `tl-step agent-${evt.agent} status-${evt.status}`;
-  }
-
-  const info = AGENT_LABELS[evt.agent] || { icon: "·", label: evt.agent };
-  const dataStr = formatStepData(evt.agent, evt.data);
-
-  existing.innerHTML = `
-    <div class="tl-icon">${info.icon}</div>
-    <div class="tl-body">
-      <div class="tl-agent">${info.label}</div>
-      <div class="tl-msg">${escHtml(evt.message)}</div>
-      ${dataStr ? `<div class="tl-data">${escHtml(dataStr)}</div>` : ""}
-    </div>`;
+function startProgress() {
+  const progress = document.getElementById("progress");
+  document.getElementById("busy-slot").append(progress);
+  document.getElementById("steps").innerHTML = "";
+  document.getElementById("progress-now").textContent = "Preparando el plan…";
+  progress.hidden = false;
+  progress.open = true;
+  setView("busy");
+  scrollTo(0, 0);
 }
 
-function formatStepData(agent, data) {
-  if (!data || Object.keys(data).length === 0) return "";
-  const d = data;
-  if (agent === "geocoder")  return `${d.lat}°N · ${d.lon}°E`;
-  if (agent === "parser")    return `${d.city || "zona sin identificar"} · ${d.guests} inv. · ${eur(d.budget)} · ${d.date}`;
-  if (agent === "venue")     return `${d.count} locales`;
-  if (agent === "catering")  return `${d.count} opciones`;
-  if (agent === "cost")      return `Total ${eur(d.total)} de ${eur(d.budget)} · ${d.within_budget ? "✓ OK" : "✗ Excedido"}`;
-  if (agent === "agenda")    return d.preview ? `"${d.preview}"` : "";
-  if (agent === "guests")    return d.preview ? `"${d.preview}"` : "";
-  if (agent === "critic")    return d.summary || "";
-  return "";
+function renderStep(evt) {
+  if (!STEPS[evt.agent]) return;
+  const [label, inProgress] = STEPS[evt.agent];
+  let step = document.getElementById(`step-${evt.agent}`);
+  if (!step) {
+    step = document.createElement("li");
+    step.id = `step-${evt.agent}`;
+    document.getElementById("steps").appendChild(step);
+  }
+  step.className = `is-${evt.status}`;
+  step.innerHTML = `<strong>${label}</strong> <span>${escHtml(evt.message)}</span>`;
+  if (evt.status === "running") document.getElementById("progress-now").textContent = `${inProgress}…`;
+}
+
+/* Al terminar, el detalle de los pasos se pliega al final del plan */
+function endProgress() {
+  const progress = document.getElementById("progress");
+  document.getElementById("progress-now").textContent = "";
+  progress.open = false;
+  document.getElementById("progress-slot").append(progress);
 }
 
 /* ============================================================
-   RENDERIZADO DE RESULTADOS FINALES
+   RENDERIZADO DEL PLAN
    ============================================================ */
 async function renderResults(data, keepEdits) {
-  const wrapper = document.getElementById("results-wrapper");
-  wrapper.style.display = "";
-  renderMap(data);
-  renderWarnings(data.warnings);
   await openPlan(data, keepEdits);
-  setTimeout(() => wrapper.scrollIntoView({ behavior: "smooth", block: "start" }), 100);
+  endProgress();
+  scrollTo(0, 0);
+  document.getElementById("plan-title").focus({ preventScroll: true });
 }
 
 /* Mapa: si falla, el resto del plan se muestra igual */
-function renderMap(data) {
+function renderMap() {
   const el = document.getElementById("map");
+  if (leafletMap) { leafletMap.remove(); leafletMap = null; }
+  // Sin lugares que situar, el mapa no aporta nada
+  const hasPoints = Object.values(plan.places).flat().some(p => p.lat && p.lon);
+  document.getElementById("map-block").hidden = !hasPoints;
+  if (!hasPoints) return;
   el.classList.remove("map-failed");
+  el.textContent = "";
   try {
-    initMap(data.coords.lat, data.coords.lon);
-    addMapMarkers(data.venues, data.restaurants, data.coords);
+    initMap(plan.coords.lat, plan.coords.lon);
+    drawMarkers();
   } catch (err) {
     console.error(err);
     el.classList.add("map-failed");
@@ -223,141 +229,72 @@ function renderMap(data) {
 }
 
 function initMap(lat, lon) {
-  if (leafletMap) { leafletMap.remove(); leafletMap = null; }
-  leafletMap = L.map("map").setView([lat, lon], 13);
+  leafletMap = L.map("map", { scrollWheelZoom: false }).setView([lat, lon], 13);
   L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-    attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+    attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
     maxZoom: 19,
   }).addTo(leafletMap);
+  markerLayer = L.layerGroup().addTo(leafletMap);
+  const points = Object.values(plan.places).flat().filter(p => p.lat && p.lon).map(p => [p.lat, p.lon]);
+  if (points.length) leafletMap.fitBounds(points, { padding: [20, 20], maxZoom: 15 });
 }
 
-function addMapMarkers(venues, restaurants, fallbackCoords) {
+/* Se redibujan al elegir, para destacar el lugar elegido */
+function drawMarkers() {
   if (!leafletMap) return;
-  const bounds = [];
-
-  // Icono personalizado para locales (verde)
-  const venueIcon = L.divIcon({
-    html: `<div style="width:24px;height:24px;background:#2d4a2d;border:2px solid #fff;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:11px;color:white;box-shadow:0 2px 6px rgba(0,0,0,.3)">🏛</div>`,
-    className: "",
-    iconSize: [24, 24],
-    iconAnchor: [12, 12],
-  });
-  // Icono para restaurantes (dorado)
-  const restIcon = L.divIcon({
-    html: `<div style="width:24px;height:24px;background:#c9a227;border:2px solid #fff;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:11px;color:white;box-shadow:0 2px 6px rgba(0,0,0,.3)">🍽</div>`,
-    className: "",
-    iconSize: [24, 24],
-    iconAnchor: [12, 12],
-  });
-
-  venues.forEach(v => {
-    const lat = v.lat || fallbackCoords.lat;
-    const lon = v.lon || fallbackCoords.lon;
-    bounds.push([lat, lon]);
-    L.marker([lat, lon], { icon: venueIcon })
-      .addTo(leafletMap)
-      .bindPopup(`<b>${escHtml(v.name)}</b><br><i>${escHtml(v.type)}</i><br>
-        <a href="${escHtml(v.osm_url)}" target="_blank" style="font-size:.75rem;color:#3d6b3d">Ver en OpenStreetMap ↗</a>`);
-  });
-
-  restaurants.forEach(r => {
-    const lat = r.lat || fallbackCoords.lat;
-    const lon = r.lon || fallbackCoords.lon;
-    bounds.push([lat, lon]);
-    L.marker([lat, lon], { icon: restIcon })
-      .addTo(leafletMap)
-      .bindPopup(`<b>${escHtml(r.name)}</b><br><i>${escHtml(r.type)}</i><br>
-        <a href="${escHtml(r.osm_url)}" target="_blank" style="font-size:.75rem;color:#c9a227">Ver en OpenStreetMap ↗</a>`);
-  });
-
-  if (bounds.length > 0) {
-    leafletMap.fitBounds(bounds, { padding: [40, 40], maxZoom: 15 });
+  markerLayer.clearLayers();
+  for (const role of ["caterer", "venue"]) {
+    for (const p of plan.places[role]) {
+      if (!p.lat || !p.lon) continue;  // los añadidos a mano no tienen coordenadas
+      const chosen = plan.selected[role] === p;
+      const size = chosen ? 20 : 12;
+      const icon = L.divIcon({
+        className: "", iconSize: [size, size],
+        html: `<span class="pin pin-${role}${chosen ? " is-chosen" : ""}"></span>`,
+      });
+      L.marker([p.lat, p.lon], { icon, title: p.name, alt: p.name, zIndexOffset: chosen ? 1000 : 0 })
+        .addTo(markerLayer)
+        .bindPopup(`<strong>${escHtml(p.name)}</strong><br>${escHtml(p.type)}`);
+    }
   }
 }
 
-/* Validación */
+/* Revisión: lo que hay que resolver y lo que falta por confirmar */
 function renderValidation(v) {
-  if (!v || !v.status) return;
-  const hasIssues = v.issues.length > 0;
-  const statusClass = hasIssues ? "vs-bad" : "vs-pending";
-
-  let issuesHtml = "";
-  if (v.issues && v.issues.length > 0) {
-    issuesHtml = `<p class="vs-title" style="margin-top:.75rem">Problemas detectados</p>
-      <ul class="validation-list">
-        ${v.issues.map(i => `<li>⚠ ${escHtml(i)}</li>`).join("")}
-      </ul>`;
-  }
-  let pendingHtml = "";
-  if (v.pending && v.pending.length > 0) {
-    pendingHtml = `<p class="vs-title" style="margin-top:.75rem">Pendiente de comprobar</p>
-      <ul class="validation-list">
-        ${v.pending.map(p => `<li>${escHtml(p)}</li>`).join("")}
-      </ul>`;
-  }
-  let suggestHtml = "";
-  if (v.suggestions && v.suggestions.length > 0) {
-    suggestHtml = `<div class="validation-suggestions">
-      <p class="vs-title">Sugerencias del Agente Crítico</p>
-      <ul class="validation-list">
-        ${v.suggestions.map(s => `<li>→ ${escHtml(s)}</li>`).join("")}
-      </ul>
-    </div>`;
-  }
-
-  document.getElementById("validation-content").innerHTML = `
-    <div class="validation-status ${statusClass}">${hasIssues ? "⚠" : "○"} ${escHtml(v.status)}</div>
-    <p style="font-size:.85rem;color:var(--ink-mid)">${escHtml(v.summary || "")}</p>
-    ${issuesHtml}
-    ${suggestHtml}
-    ${pendingHtml}`;
+  const list = (title, items, className = "") => items.length
+    ? `<h2>${title}</h2><ul class="${className}">${items.map(i => `<li>${escHtml(i)}</li>`).join("")}</ul>`
+    : "";
+  document.getElementById("review").innerHTML =
+    list("Por resolver", v.issues, "is-issue") + list("Sugerencias", v.suggestions) + list("Por confirmar", v.pending);
 }
 
-/* Warnings */
-function renderWarnings(warnings) {
-  const box = document.getElementById("warnings-box");
-  if (!warnings?.length) {
-    document.getElementById("warnings-content").innerHTML = "";
-    return;
-  }
-  box.style.display = "";
-  document.getElementById("warnings-content").innerHTML =
-    warnings.map(w => `<p>⚠ ${escHtml(w)}</p>`).join("");
-}
+const capitalize = text => text.charAt(0).toUpperCase() + text.slice(1);
 
 /* ============================================================
    HELPERS UI
    ============================================================ */
-function resetUI() {
-  document.getElementById("timeline").innerHTML = "";
-  document.getElementById("orch-section").style.display = "none";
-  document.getElementById("results-wrapper").style.display = "none";
-  document.getElementById("warnings-box").style.display = "none";
-  document.getElementById("orch-pulse").style.animationPlayState = "running";
-}
-
 function setLoading(on) {
-  const btn = document.getElementById("plan-btn");
-  btn.disabled = on;
-  btn.classList.toggle("loading", on);
+  document.getElementById("plan-btn").disabled = on;
+  document.getElementById("new-plan-btn").disabled = on;
 }
 
-/* Tras una búsqueda fallida. Si venía de la ficha, el error se muestra junto a ella */
-function showPreviousPlan(fromBriefForm) {
-  document.getElementById("results-wrapper").style.display = "";
-  if (document.getElementById("warnings-content").innerHTML) {
-    document.getElementById("warnings-box").style.display = "";
+/* El plan anterior, si lo hay, sigue disponible. Si la búsqueda venía de la ficha,
+   el error se muestra junto a ella. */
+function showFailure(fromBriefForm) {
+  const error = document.getElementById("error-box");
+  document.getElementById("progress").hidden = true;
+  if (!fromBriefForm) {
+    setView("form");
+    const invalid = document.querySelector("#input-section [aria-invalid]");
+    if (invalid) invalid.focus();
+    else error.scrollIntoView({ block: "center" });
+    return;
   }
-  if (!fromBriefForm) return;
-  const message = document.getElementById("error-box").textContent;
+  const message = error.textContent;
   clearError();
+  setView("plan");
   setPlanStatus(message, true);
-  document.getElementById("brief-card").scrollIntoView({ block: "start" });
-}
-
-function stopPulse() {
-  const p = document.getElementById("orch-pulse");
-  if (p) p.style.animationPlayState = "paused";
+  document.getElementById("plan-status").scrollIntoView({ block: "center" });
 }
 
 const FIELD_IDS = { brief: "brief", city: "city", date: "event-date" };
@@ -366,20 +303,22 @@ const FIELD_IDS = { brief: "brief", city: "city", date: "event-date" };
 function showGlobalError(msg, field) {
   document.getElementById("error-box").textContent = msg;
   // Los pasos que quedaron a medias ya no están en curso
-  document.querySelectorAll(".tl-step.status-running").forEach(el =>
-    el.classList.replace("status-running", "status-error"));
+  document.querySelectorAll("#steps .is-running").forEach(el => el.classList.replace("is-running", "is-error"));
+  document.getElementById("progress-now").textContent = "";
   const input = document.getElementById(FIELD_IDS[field]);
   if (input) {
     input.setAttribute("aria-invalid", "true");
+    input.setAttribute("aria-describedby", "error-box");
     input.focus();
-  } else {
-    document.getElementById("error-box").scrollIntoView({ block: "center" });
   }
 }
 
 function clearError() {
   document.getElementById("error-box").textContent = "";
-  document.querySelectorAll("[aria-invalid]").forEach(el => el.removeAttribute("aria-invalid"));
+  document.querySelectorAll("[aria-invalid]").forEach(el => {
+    el.removeAttribute("aria-invalid");
+    el.removeAttribute("aria-describedby");
+  });
 }
 
 async function showHttpError(response) {
@@ -422,19 +361,18 @@ async function copyText(elementId, btn) {
   const text = document.getElementById(elementId).value;
   try {
     await navigator.clipboard.writeText(text);
-    btn.textContent = "✓ Copiado";
-    btn.classList.add("copied");
-    setTimeout(() => { btn.textContent = "⎘ Copiar"; btn.classList.remove("copied"); }, 2000);
+    btn.textContent = "Copiado";
+    setTimeout(() => { btn.textContent = "Copiar"; }, 2000);
   } catch {
-    btn.textContent = "Error";
-    setTimeout(() => { btn.textContent = "⎘ Copiar"; }, 2000);
+    btn.textContent = "No se ha podido copiar";
+    setTimeout(() => { btn.textContent = "Copiar"; }, 2000);
   }
 }
 
 /* ============================================================
    INICIO
    ============================================================ */
-checkOllama();
+checkTextMode();
 
 // Zona y fecha empiezan vacías: un valor por defecto pisaría lo escrito en el texto
 (function setMinDate() {
