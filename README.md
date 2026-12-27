@@ -185,7 +185,9 @@ json
 6. **Ajusta el plan:** corrige la ficha, elige local y catering (o escribe los tuyos), pon tus tarifas reales, añade conceptos y edita los textos. El total y la validación se recalculan al momento.
 7. **Prepara la propuesta:** añade cliente, nombre de tu negocio y logotipo, y guárdala como PDF desde la ventana de impresión del navegador.
 
-> El servidor no guarda tus eventos ni tus clientes; solo una copia en `data/` de los datos públicos de los mapas (zonas buscadas y sus locales). El último plan y los datos de tu negocio se guardan solo en tu navegador; al preparar otro plan, el anterior se sustituye. Puedes borrarlo con **"Borrar este plan"**.
+8. **Guarda tus tarifas:** en **"Mis tarifas"** anotas precios habituales, proveedores y servicios propios. En cada plan nuevo, tus locales y caterings de esa zona salen los primeros con su precio, y los servicios marcados se suman solos. También puedes guardarlos desde el presupuesto de un plan.
+
+> El servidor no guarda tus eventos ni tus clientes; solo una copia en `data/` de los datos públicos de los mapas (zonas buscadas y sus locales). El último plan, tus tarifas y los datos de tu negocio se guardan solo en tu navegador (si borras sus datos, se pierden); al preparar otro plan, el anterior se sustituye. Puedes borrarlo con **"Borrar este plan"**.
 
 ### 💻 Desde la API (Terminal)
 
@@ -206,6 +208,7 @@ Otros endpoints, los que usa la interfaz para editar un plan:
 | --- | --- |
 | `GET /options` | Tipos de evento y requisitos admitidos en la ficha. |
 | `POST /plan` con `details` | Busca de nuevo a partir de una ficha editada, sin analizar el texto. |
+| `POST /plan` con `catalog` | Incluye tarifas habituales y proveedores propios. |
 | `POST /plan/update` | Recalcula costes, validación y plantillas con los datos y precios enviados. No usa IA ni red. |
 | `POST /plan/text` | Vuelve a redactar solo el programa (`agenda`) o la invitación (`invitation`). |
 
@@ -257,6 +260,7 @@ event-planner-agents/
 ├── orchestrator.py          # Orquestador: secuencia, límites de tiempo y eventos
 ├── events.py                # Tipos de evento y requisitos: palabras, locales, plantillas
 ├── parsing.py               # Texto libre → ficha del evento
+├── catalog.py               # Tarifas y proveedores propios: cuáles corresponden a cada evento
 ├── editing.py               # Edición del plan: recálculo y regeneración de textos
 ├── agents.py                # Agentes especialistas, CriticAgent y modelos de datos (dataclasses)
 ├── services/                # Servicios y APIs externas
@@ -270,6 +274,7 @@ event-planner-agents/
 │   ├── app.css              # Estilos, incluida la impresión de la propuesta
 │   ├── app.js               # Vistas, formulario, progreso, mapa y revisión
 │   ├── edit.js              # Plan editable y su guardado en el navegador
+│   ├── rates.js             # Mis tarifas y su uso desde el plan
 │   ├── proposal.js          # Propuesta para el cliente
 │   └── vendor/              # Leaflet y tipografía, con sus licencias
 ├── tests/                   # Pruebas automáticas sin red ni Ollama

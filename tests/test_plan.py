@@ -20,6 +20,7 @@ import events
 import orchestrator
 import parsing
 from agents import UNKNOWN_DATE, CostAgent, CriticAgent, EventBrief, EventState
+from catalog import Catalog, Provider
 from orchestrator import Orchestrator
 from parsing import BriefError, parse_brief
 from services import geocoding, places, store
@@ -495,7 +496,7 @@ class Services(unittest.IsolatedAsyncioTestCase):
 
 
 class Pipeline(unittest.IsolatedAsyncioTestCase):
-    async def run_plan(self, text, venues=None, geocode=(39.4, -0.3)):
+    async def run_plan(self, text, venues=None, geocode=(39.4, -0.3), catalog=None):
         def mock(value):
             failed = isinstance(value, Exception)
             return AsyncMock(side_effect=value) if failed else AsyncMock(return_value=value)
@@ -504,7 +505,7 @@ class Pipeline(unittest.IsolatedAsyncioTestCase):
                 patch("services.geocoding.geocode_city", mock(geocode)), \
                 patch("services.places.search_event_venues", mock([VENUE] if venues is None else venues)), \
                 patch("services.places.search_restaurants", mock([])):
-            events = [event async for event in Orchestrator().run(text)]
+            events = [event async for event in Orchestrator().run(text, catalog=catalog)]
         json.dumps(events)  # todo lo emitido debe ser serializable
         return events
 
@@ -513,6 +514,41 @@ class Pipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1]["type"], "complete")
         last = {e["agent"]: e["status"] for e in events if e["type"] == "step"}
         self.assertEqual(set(last.values()), {"done"})
+
+    async def test_own_providers_come_first_with_their_prices(self):
+        catalog = Catalog.model_validate({
+            "contingency_pct": 0,
+            "catering_rate": {"amount": 70},
+            "providers": [
+                {"role": "venue", "name": "Mini", "capacity": 20, "price": {"amount": 1}},
+                {"role": "venue", "name": "sala azul", "zone": "Alicante, valéncia",
+                 "price": {"amount": 2000, "per_person": False}},
+                {"role": "venue", "name": "De otra ciudad", "zone": "Madrid"},
+                {"role": "caterer", "name": "Sabor"},
+                {"role": "service", "name": "Coordinación", "always": True,
+                 "price": {"amount": 900, "per_person": False}},
+                {"role": "service", "name": "DJ", "price": {"amount": 400, "per_person": False}},
+            ]})
+        found = [{"name": "Otra", "capacity": "N/D"}, VENUE | {"osm_url": "https://osm.test/1"}]
+        plan = (await self.run_plan(
+            "Boda en Valencia, 80 personas, 15.000 €", venues=found, catalog=catalog))[-1]["data"]
+        self.assertEqual([v["name"] for v in plan["venues"]], ["sala azul", "Otra", "Mini"])
+        self.assertEqual(plan["venues"][0]["osm_url"], "https://osm.test/1")
+        self.assertEqual(plan["caterer"]["name"], "Sabor")
+        self.assertEqual([e["label"] for e in plan["costs"]["extras"]], ["Coordinación"])
+        self.assertEqual(plan["total_cost"], 2000 + 70 * 80 + 900)
+        self.assertEqual([plan["costs"][k]["estimated"] for k in ("venue", "catering")], [False, True])
+        self.assertIn("tarifa habitual", " ".join(plan["validation"]["pending"]))
+        self.assertIn("sala azul", plan["invitation"])
+
+    async def test_own_providers_survive_a_service_failure(self):
+        catalog = Catalog(providers=[Provider(role="venue", name="Finca Ana", capacity=100)])
+        events = await self.run_plan(
+            "Boda en Valencia, 80 personas, 15.000 €", places.PlacesUnavailable("x"), catalog=catalog)
+        plan = events[-1]["data"]
+        self.assertEqual([v["name"] for v in plan["venues"]], ["Finca Ana"])
+        self.assertTrue(plan["venues_unavailable"])
+        self.assertEqual(plan["validation"]["issues"], [])
 
     async def test_zero_budget_completes(self):
         events = await self.run_plan("Fiesta en Valencia, 20 personas, 0 €")
@@ -606,7 +642,7 @@ class Api(unittest.TestCase):
     def test_page_only_loads_local_assets(self):
         page = self.client.get("/").text
         self.assertNotRegex(page, r'(?:src|href)="https?://')
-        for path in ("app.css", "app.js", "edit.js", "proposal.js",
+        for path in ("app.css", "app.js", "edit.js", "proposal.js", "rates.js",
                      "vendor/leaflet/leaflet.js", "vendor/leaflet/leaflet.css",
                      "vendor/fonts/libre-franklin.woff2", "icon.svg"):
             self.assertIn(self.client.get(f"/static/{path}").status_code, (200,), path)
@@ -683,6 +719,14 @@ class Editing(unittest.TestCase):
         self.assertAlmostEqual(plan["total_cost"], 4372.5)
         self.assertTrue(plan["within_budget"])
         self.assertNotIn("precio", " ".join(plan["validation"]["pending"]))
+
+    def test_usual_rate_replaces_the_estimate_but_not_a_price(self):
+        rates = {"venue_rate": {"amount": 1500, "per_person": False}, "catering_rate": {"amount": 80}}
+        plan = self.update({"budget": 100}, **rates, venue_price={"amount": 900, "per_person": False})
+        self.assertEqual([plan["costs"][k]["total"] for k in ("venue", "catering")], [900, 4000])
+        self.assertTrue(plan["costs"]["catering"]["estimated"])
+        self.assertNotIn("casual", " ".join(plan["validation"]["suggestions"]))
+        self.assertEqual(self.update(**rates)["costs"]["venue"]["total"], 1500)
 
     def test_savings_ignore_fixed_costs(self):
         """Quitar invitados no abarata lo que se paga en total."""

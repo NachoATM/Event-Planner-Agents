@@ -8,9 +8,9 @@ inicial, de modo que las reglas no se duplican en JavaScript.
 
 import asyncio
 import logging
-from typing import Annotated, Literal
+from typing import Literal
 
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 import events
 from agents import (
@@ -21,18 +21,14 @@ from agents import (
     EventState,
     Extra,
     GuestAgent,
-    Price,
 )
+from catalog import Percent, PriceData
+from catalog import text as _text
 from parsing import normalize_date
 
 logger = logging.getLogger(__name__)
 
 _TEXT_LIMIT = 90  # segundos para regenerar un texto antes de usar la plantilla
-
-
-def _text(max_length: int, min_length: int = 0):
-    return Annotated[str, StringConstraints(
-        strip_whitespace=True, min_length=min_length, max_length=max_length)]
 
 
 class BriefData(BaseModel):
@@ -77,11 +73,6 @@ class PlaceData(BaseModel):
     custom: bool = False
 
 
-class PriceData(BaseModel):
-    amount: float = Field(ge=0, le=1e9, allow_inf_nan=False)
-    per_person: bool = True
-
-
 class ExtraData(PriceData):
     label: _text(80, 1)
 
@@ -93,10 +84,12 @@ class PlanData(BaseModel):
 
 
 class UpdateRequest(PlanData):
-    venue_price: PriceData | None = None      # None → precio estimado
+    venue_price: PriceData | None = None      # None → tarifa habitual o estimación
     catering_price: PriceData | None = None
+    venue_rate: PriceData | None = None       # tarifas habituales vigentes en este plan
+    catering_rate: PriceData | None = None
     extras: list[ExtraData] = Field(default=[], max_length=30)
-    contingency_pct: float = Field(default=10, ge=0, le=100, allow_inf_nan=False)
+    contingency_pct: Percent = 10
 
 
 class TextRequest(PlanData):
@@ -114,8 +107,9 @@ def _state(data: PlanData) -> EventState:
 async def update_plan(data: UpdateRequest) -> dict:
     """Recalcula costes, validación y plantillas. No usa el LLM ni la red."""
     state = _state(data)
-    state.venue_price = Price(**data.venue_price.model_dump()) if data.venue_price else None
-    state.catering_price = Price(**data.catering_price.model_dump()) if data.catering_price else None
+    for name in ("venue_price", "catering_price", "venue_rate", "catering_rate"):
+        price = getattr(data, name)
+        setattr(state, name, price and price.to_price())
     state.extras = [Extra(**extra.model_dump()) for extra in data.extras]
     state.contingency_pct = data.contingency_pct
 

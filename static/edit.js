@@ -35,30 +35,39 @@ async function openPlan(data, keepEdits) {
   const previous = keepEdits ? plan : null;
   clearTimeout(updateTimer);
   updateSeq++;
-  const own = role => previous ? previous.places[role].filter(p => p.custom) : [];
+  // Los de las tarifas ya vienen en los resultados, si corresponden a la zona
+  const isListed = (place, places) => places.some(p => p.name.toLowerCase() === place.name.toLowerCase());
+  const own = (role, places) => previous
+    ? previous.places[role].filter(p => p.custom && !p.saved && !isListed(p, places)) : [];
   // Lo que el usuario eligió se mantiene si sigue entre los resultados
   const keptPick = (role, places) => {
     const pick = previous?.picked[role] ? previous.selected[role] : null;
-    return pick?.custom ? pick : pick && places.find(p => p.osm_url === pick.osm_url) || null;
+    if (!pick) return null;
+    return places.find(p => pick.osm_url ? p.osm_url === pick.osm_url : isListed(pick, [p]))
+      || (pick.custom && !pick.saved ? pick : null);
   };
+  // "Sin decidir" también es una elección
+  const undecided = role => previous?.picked[role] && !previous.selected[role];
   plan = {
     options,
     coords: data.coords,
     warnings: data.warnings,
     brief: data.brief,
     places: {
-      venue: [...own("venue"), ...data.venues],
-      caterer: [...own("caterer"), ...data.restaurants],
+      venue: [...own("venue", data.venues), ...data.venues],
+      caterer: [...own("caterer", data.restaurants), ...data.restaurants],
     },
     unavailable: { venue: data.venues_unavailable, caterer: data.restaurants_unavailable },
     selected: {
       venue: keptPick("venue", data.venues) || data.venues[0] || null,
-      caterer: keptPick("caterer", data.restaurants),
+      caterer: keptPick("caterer", data.restaurants) || (undecided("caterer") ? null
+        : data.restaurants.find(p => p.name === data.caterer?.name) || null),
     },
     picked: previous?.picked || { venue: false, caterer: false },
     // Precio por proveedor: al cambiar de local no se arrastra la tarifa del anterior
     prices: previous?.prices || { venue: new Map(), caterer: new Map() },
-    extras: previous?.extras || [],
+    rates: data.rates,  // tarifas habituales al crear el plan: cambiarlas después no lo altera
+    extras: previous?.extras || data.costs.extras.map(({ label, amount, per_person }) => ({ label, amount, per_person })),
     contingency: previous?.contingency ?? data.costs.contingency_pct,
     costs: data.costs,
     total: data.total_cost,
@@ -71,6 +80,11 @@ async function openPlan(data, keepEdits) {
   };
   // El servidor redacta los textos con el primer local de su lista
   for (const kind of Object.keys(TEXTS)) plan.texts[kind].basis = textBasis(data.venues[0]);
+  for (const role of ["venue", "caterer"]) {
+    for (const { name, price } of plan.places[role]) {
+      if (price && !plan.prices[role].has(name)) plan.prices[role].set(name, price);
+    }
+  }
   plan.touched = Boolean(previous);
   if (!previous) resetProposal();
 
@@ -86,6 +100,8 @@ function renderPlan() {
   renderPlaces("venue");
   renderPlaces("caterer");
   renderBudgetForm();
+  renderSavedServices();
+  byId("save-prices-status").textContent = "";
   renderText("agenda");
   renderText("invitation");
   renderValidation(plan.validation);
@@ -196,6 +212,8 @@ async function updatePlan() {
       ...planPayload(),
       venue_price: priceOf("venue"),
       catering_price: priceOf("caterer"),
+      venue_rate: plan.rates?.venue,
+      catering_rate: plan.rates?.catering,
       extras: plan.extras.filter(e => e.label.trim()),
       contingency_pct: plan.contingency,
     });
@@ -421,15 +439,12 @@ function addOwnPlace(event, role) {
 /* Campos de precio. Se redibujan solo al cambiar la estructura, para no perder
    el foco al escribir; los importes los actualiza renderTotals(). */
 function renderBudgetForm() {
-  const perPerson = on => `
-    <option value="1"${on ? " selected" : ""}>por persona</option>
-    <option value=""${on ? "" : " selected"}>en total</option>`;
-  const row = (id, concept, price, placeholder, extra = "") => `
+  const row = (id, concept, price, placeholder, extra = "", rate = null) => `
     <div class="cost-row" data-row="${id}">
       <div class="cost-concept">${concept}</div>
       <input class="cost-amount" type="number" min="0" step="any" inputmode="decimal"
         value="${price ? price.amount : ""}" placeholder="${placeholder}" aria-label="Precio">
-      <select class="cost-mode" aria-label="Cómo se aplica el precio">${perPerson(price ? price.per_person : true)}</select>
+      <select class="cost-mode" aria-label="Cómo se aplica el precio">${modeOptions((price || rate || { per_person: true }).per_person)}</select>
       <div class="cost-total"></div>
       ${extra || "<span></span>"}
     </div>`;
@@ -439,8 +454,8 @@ function renderBudgetForm() {
   };
 
   byId("cost-rows").innerHTML =
-    row("venue", provider("venue", "Local"), priceOf("venue"), "")
-    + row("caterer", provider("caterer", "Catering"), priceOf("caterer"), "")
+    row("venue", provider("venue", "Local"), priceOf("venue"), "", "", plan.rates?.venue)
+    + row("caterer", provider("caterer", "Catering"), priceOf("caterer"), "", "", plan.rates?.catering)
     + plan.extras.map((e, i) => row(
         `extra-${i}`,
         `<input class="cost-label" type="text" maxlength="80" value="${escHtml(e.label)}" placeholder="DJ, flores, transporte" aria-label="Concepto">`,

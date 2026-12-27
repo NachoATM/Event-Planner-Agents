@@ -78,14 +78,17 @@ textarea { resize: vertical; }
 /* ── Estructura ────────────────────────────────────────────────────── */
 .app-bar { border-bottom: 1px solid var(--line); }
 .app-bar .wrap { align-items: center; display: flex; justify-content: space-between; min-height: 3.75rem; }
+.app-actions { display: flex; gap: .5rem; }
 .app-name { align-items: center; color: var(--green); display: flex; font-size: 1.0625rem; font-weight: 700; gap: .6rem; letter-spacing: -.01em; }
 .mark { fill: currentColor; height: 1.75rem; width: 1.75rem; }
 .app-footer { border-top: 1px solid var(--line); color: var(--text-2); font-size: var(--small); padding: .75rem 0; }
 
 [data-view="form"] :is(#results-wrapper, #new-plan-btn, .app-footer),
-[data-view="busy"] :is(#results-wrapper, #input-section, #new-plan-btn, .app-footer),
+[data-view="busy"] :is(#results-wrapper, #input-section, .app-actions, .app-footer),
 [data-view="plan"] .start,
-.proposal-mode :is(main, #new-plan-btn, .app-footer) { display: none; }
+[data-view="rates"] :is(.start, #results-wrapper, #rates-btn, #new-plan-btn, .app-footer),
+[data-view]:not([data-view="rates"]) .rates,
+.proposal-mode :is(main, .app-actions, .app-footer) { display: none; }
 
 .columns { display: grid; gap: 2.5rem; grid-template-columns: minmax(0, 1fr) 19rem; padding-bottom: 2rem; padding-top: 1.75rem; }
 .side h2 { font-size: 1rem; }
@@ -203,13 +206,33 @@ main { display: flex; flex-direction: column; }
 .cost-sum > * { font-weight: 700 !important; }
 .cost-row.cost-end { border: none; min-height: 1.75rem; padding: 0; }
 .cost-end > :first-child { font-weight: 400; }
-#add-extra-btn { margin-top: .9rem; }
+.cost-actions { align-items: center; display: flex; flex-wrap: wrap; gap: .5rem .75rem; margin: .9rem 0 .4rem; }
+.cost-actions select { width: 13.5rem; }
+.cost-actions .text-btn { margin-left: auto; }
 
 .text-part { display: flex; flex-direction: column; }
 .text-part .part-head { align-items: center; gap: .5rem; }
 .text-part h2 { margin-right: auto; }
 .text-content { line-height: 1.6; min-height: 8rem; padding: .75rem .9rem; }
 .text-part .note { margin-top: .4rem; }
+
+/* ── Mis tarifas ───────────────────────────────────────────────────── */
+.rates { padding-bottom: 3rem; padding-top: 2rem; }
+.rates section { border-top: 1px solid var(--line); margin-top: 1.5rem; padding-top: 1.5rem; }
+.rates-head { align-items: start; display: grid; gap: .5rem 1rem; grid-template-columns: 1fr auto; }
+.rates-head .note { grid-column: 1 / -1; }
+#rates-status { color: var(--green); font-weight: 500; }
+.usual { display: flex; flex-wrap: wrap; gap: 1rem 2.5rem; }
+.usual label { font-size: .875rem; }
+.usual-price { display: grid; gap: .5rem; grid-template-columns: 7rem 8.5rem; }
+.usual > .field:last-child .cost-amount { width: 7rem; }
+.rate-head, .rate-row { display: grid; gap: .5rem; grid-template-columns: 9rem minmax(0, 1.4fr) minmax(0, 1fr) 6.5rem 8.5rem 11.5rem 3rem; }
+.rate-head { color: var(--text-2); font-size: var(--small); padding-bottom: .3rem; }
+.rate-head > :nth-child(4) { text-align: right; }
+.rate-row { align-items: center; border-top: 1px solid var(--line); padding: .45rem 0; }
+.rate-detail { align-items: center; display: flex; font-size: .875rem; gap: .5rem; }
+.rate-detail [type="number"] { width: 5.5rem; }
+#add-provider-btn { margin-top: .9rem; }
 
 /* Total y revisión, a la vista mientras se trabaja */
 .summary { align-self: start; max-height: 100vh; overflow-y: auto; position: sticky; top: 0; }
@@ -278,6 +301,9 @@ main { display: flex; flex-direction: column; }
   .columns, .proposal { gap: 1.25rem; grid-template-columns: minmax(0, 1fr); }
   .form-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .start { grid-template-columns: minmax(0, 1fr); }
+  .rate-head { display: none; }
+  .rate-row { grid-template-columns: 9rem 8.5rem minmax(0, 1fr) minmax(0, 1fr); padding: .8rem 0; }
+  .rate-row > :nth-child(2) { grid-column: span 2; }
   .start-work { justify-self: start; max-width: 46rem; padding: 2rem 1.5rem; }
   .start-sample { padding: 1.5rem 1.5rem 0; }
   .start-sample .sheet { max-height: 26rem; overflow: hidden; }
@@ -309,6 +335,11 @@ main { display: flex; flex-direction: column; }
   .pair, .sheet-places { grid-template-columns: minmax(0, 1fr); }
   .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .facts { gap: .3rem 1.5rem; }
+  .app-bar .btn { padding-inline: .7rem; }
+  .cost-actions :is(select, .btn) { width: 100%; }
+  .cost-actions .text-btn { margin: 0; }
+  .rate-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .rate-row > :nth-child(2) { grid-column: 1 / -1; grid-row: 1; }
   .check, .text-btn { min-height: 2.25rem; }
   .place { padding-block: .6rem; }
   .steps li { grid-template-columns: 1rem minmax(0, 1fr); }
@@ -323,6 +354,10 @@ main { display: flex; flex-direction: column; }
   .cost-end { padding: 0; }
   .proposal-bar { position: static; }
   .proposal-bar h1, .proposal-bar .note { width: 100%; }
+}
+@media (max-width: 480px) {
+  /* Con los dos botones no cabe el nombre: queda el símbolo */
+  [data-view="plan"] .app-name span { clip-path: inset(50%); height: 1px; overflow: hidden; position: absolute; width: 1px; }
 }
 @page { size: A4; margin: 18mm 16mm; }
 @media print {

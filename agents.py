@@ -89,6 +89,8 @@ class EventState:
     caterer: dict | None = None
     venue_price: Price | None = None  # None → tarifa estimada
     catering_price: Price | None = None
+    venue_rate: Price | None = None  # tarifa habitual del usuario, a falta de precio real
+    catering_rate: Price | None = None
     extras: list[Extra] = field(default_factory=list)
     contingency_pct: float = 10.0  # margen para imprevistos
 
@@ -274,16 +276,17 @@ class CostAgent(BaseAgent):
 
     # GUARDARRAÍL PRESUPUESTARIO: si el total supera el presupuesto, se marca
     within_budget=False. El CriticAgent usa este flag para avisar y proponer ajustes.
-    Usa el precio que indique el usuario y, si no lo hay, una tarifa estimada por
-    persona. Añade los conceptos extra y un margen para imprevistos.
+    Usa el precio que indique el usuario; si no lo hay, su tarifa habitual y, en
+    último término, una estimación por persona. Añade los conceptos extra y un margen para imprevistos.
     """
     name = "cost"
     description = "Sumando local, catering e imprevistos"
 
     async def run(self, state: EventState) -> EventState:
         guests = state.brief.guests
-        venue = state.venue_price or Price(VenueAgent.COST_PER_PERSON)
-        catering = state.catering_price or Price(CateringAgent.cost_per_person(state.brief.style))
+        venue = state.venue_price or state.venue_rate or Price(VenueAgent.COST_PER_PERSON)
+        catering = (state.catering_price or state.catering_rate
+                    or Price(CateringAgent.cost_per_person(state.brief.style)))
         prices = [venue, catering, *state.extras]
 
         def line(price: Price, **more) -> dict:
@@ -492,7 +495,7 @@ class CriticAgent:
                 )
             catering = state.costs["catering"]
             cpp_saving = catering["amount"] - CateringAgent.cost_per_person("casual")
-            if catering["estimated"] and cpp_saving > 0:
+            if catering["estimated"] and not state.catering_rate and cpp_saving > 0:
                 saving = cpp_saving * guests * (1 + state.contingency_pct / 100)
                 suggestions.append(
                     f"Un catering de estilo casual ahorraría unos {eur(saving)}."
@@ -543,10 +546,12 @@ class CriticAgent:
             if need in events.CATERING_NEEDS and need not in caterer.get("needs_met", ()):
                 pending.append(f"Que {caterer_name} ofrezca {events.NEEDS[need].label}.")
         if not state.catering_price:
-            pending.append("El precio del catering: es una estimación por estilo.")
+            pending.append(
+                "El precio del catering: se ha usado tu tarifa habitual." if state.catering_rate
+                else "El precio del catering: es una estimación por estilo.")
 
         # ── COMPLETITUD ─────────────────────────────────────────────────────
-        if state.venues_unavailable:
+        if state.venues_unavailable and not state.venues:
             issues.append("No se han podido buscar locales: OpenStreetMap no responde.")
             suggestions.append("Vuelve a preparar el plan en unos minutos.")
         elif not state.venues:

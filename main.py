@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field, field_validator
 load_dotenv()  # Carga .env si existe; debe ir antes de importar los módulos que leen el entorno
 
 import editing  # noqa: E402
+from catalog import Catalog  # noqa: E402
 from orchestrator import Orchestrator  # noqa: E402
 from parsing import BriefError  # noqa: E402
 
@@ -68,6 +69,7 @@ class PlanRequest(BaseModel):
     city: str | None = Field(default=None, max_length=100)
     date: Date | None = None
     details: editing.BriefData | None = None  # ficha editada: sustituye al análisis del texto
+    catalog: Catalog | None = None  # tarifas y proveedores del usuario
 
     @field_validator("brief")
     @classmethod
@@ -103,7 +105,8 @@ async def plan_event(req: PlanRequest):
         # El orquestador limita el tiempo de cada paso y siempre termina
         try:
             async for step in orchestrator.run(
-                    req.brief.strip(), city=req.city, date=req.date, brief=details):
+                    req.brief.strip(), city=req.city, date=req.date, brief=details,
+                    catalog=req.catalog):
                 yield f"data: {json.dumps(step, ensure_ascii=False)}\n\n"
         except Exception as exc:
             logger.exception("Error catastrófico en el orquestador")

@@ -25,7 +25,7 @@ let leafletMap = null;
 let markerLayer = null;
 
 /* ============================================================
-   VISTAS: "form" (descripción), "busy" (preparando) y "plan"
+   VISTAS: "form" (descripción), "busy" (preparando), "plan" y "rates"
    ============================================================ */
 function setView(view) {
   document.body.dataset.view = view;
@@ -97,6 +97,7 @@ async function startPlan(details = null) {
         city: details ? null : city,
         date: details ? null : date,
         details,
+        catalog: catalogPayload(),
       }),
     });
 
@@ -276,6 +277,7 @@ const capitalize = text => text.charAt(0).toUpperCase() + text.slice(1);
 function setLoading(on) {
   document.getElementById("plan-btn").disabled = on;
   document.getElementById("new-plan-btn").disabled = on;
+  document.getElementById("rates-btn").disabled = on;
 }
 
 /* El plan anterior, si lo hay, sigue disponible. Si la búsqueda venía de la ficha,

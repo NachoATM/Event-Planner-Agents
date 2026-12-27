@@ -36,6 +36,7 @@ from agents import (
     VenueAgent,
     eur,
 )
+from catalog import Catalog
 from events import event_type
 from parsing import BriefError, parse_brief
 from services import geocoding
@@ -99,6 +100,11 @@ def _full_state(state: EventState) -> dict:
         "venues_unavailable": state.venues_unavailable,
         "restaurants": state.restaurants,
         "restaurants_unavailable": state.restaurants_unavailable,
+        "caterer": state.caterer,
+        "rates": {
+            "venue": state.venue_rate and asdict(state.venue_rate),
+            "catering": state.catering_rate and asdict(state.catering_rate),
+        },
         "costs": state.costs,
         "total_cost": state.total_cost,
         "within_budget": state.within_budget,
@@ -163,11 +169,13 @@ class Orchestrator:
         city: str | None = None,
         date: Date | None = None,
         brief: EventBrief | None = None,
+        catalog: Catalog | None = None,
     ) -> AsyncGenerator[dict, None]:
         """
         Async generator. Emite un dict por cada paso del pipeline.
         El frontend consume estos eventos para animar la orquestación.
         Con `brief` (ficha ya confirmada por el usuario) no se analiza el texto.
+        `catalog` son sus tarifas y proveedores, que van antes que los de OpenStreetMap.
         """
         deadline = time.monotonic() + PIPELINE_TIMEOUT
 
@@ -205,6 +213,8 @@ class Orchestrator:
             yield _error(str(exc), field="city")
             return
         state = EventState(brief=brief, lat=lat, lon=lon)
+        catalog = catalog or Catalog()
+        catalog.prepare(state)
         yield _step(
             "geocoder", "done",
             {"lat": round(lat, 4), "lon": round(lon, 4)},
@@ -216,23 +226,27 @@ class Orchestrator:
             agent = AgentClass()
             yield _step(agent.name, "running", {}, f"{agent.description}…")
             limit = self._time_limit(agent, deadline - time.monotonic())
+            status, message = "done", ""
             try:
                 async with asyncio.timeout(limit):
                     state = await agent.run(state)
-                yield _step(agent.name, "done", _agent_data(agent.name, state),
-                            _done_message(agent.name, state))
             except TimeoutError:
                 logger.warning("Agente '%s': agotados sus %.0f s", agent.name, limit)
                 agent.fallback(state)
-                yield _step(agent.name, "done", _agent_data(agent.name, state),
-                            "Ha tardado demasiado; el plan continúa con una alternativa")
+                message = "Ha tardado demasiado; el plan continúa con una alternativa"
             except Exception as exc:
                 logger.exception("Error en agente '%s'", agent.name)
                 agent.fallback(state)
-                yield _step(agent.name, "error", {},
-                            "Este paso ha fallado; el resto del plan continúa. "
-                            f"Detalle: {type(exc).__name__} (ver logs/app.log)")
-                # Continuamos con el siguiente agente — degradación parcial
+                status = "error"
+                message = ("Este paso ha fallado; el resto del plan continúa. "
+                           f"Detalle: {type(exc).__name__} (ver logs/app.log)")
+            # Los proveedores propios no dependen de que OpenStreetMap responda
+            if isinstance(agent, VenueAgent):
+                catalog.add_places("venue", state)
+            elif isinstance(agent, CateringAgent):
+                catalog.add_places("caterer", state)
+            yield _step(agent.name, status, _agent_data(agent.name, state),
+                        message or _done_message(agent.name, state))
 
         # ── 4. Agente Crítico ────────────────────────────────────────────────
         yield _step("critic", "running", {}, "Comprobando presupuesto, aforo y requisitos…")
