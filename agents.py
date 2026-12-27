@@ -16,9 +16,9 @@ Guardarraíles (busca "# GUARDARRAÍL" en el código para localizarlos):
 
 import logging
 import re
-import unicodedata
 from dataclasses import dataclass, field
 
+import events
 from services import llm, places
 
 logger = logging.getLogger(__name__)
@@ -43,6 +43,8 @@ class EventBrief:
     budget: float = 10_000.0
     date: str = UNKNOWN_DATE
     style: str = "moderno"
+    event_type: str = ""  # clave de events.EVENT_TYPES; "" si no se sabe
+    needs: list[str] = field(default_factory=list)  # claves de events.NEEDS
     raw_text: str = ""
     llm_used: bool = False  # True si el parser usó LLM, False si usó regex
     assumed: list[str] = field(default_factory=list)  # campos que el texto no indicaba
@@ -111,6 +113,16 @@ class BaseAgent:
         El orquestador la usa cuando run() falla o agota su tiempo."""
 
 
+def _describe(b: EventBrief) -> str:
+    """Contexto del evento para los prompts, con las palabras del propio usuario."""
+    needs = ", ".join(events.NEEDS[n].label for n in b.needs)
+    return (
+        f"{events.event_type(b.event_type).label}"
+        + (f" (requisitos: {needs})" if needs else "")
+        + f'. Petición original del cliente: "{b.raw_text}"'
+    )
+
+
 def _plain_text(text: str) -> str:
     """Quita el Markdown que añaden los LLMs: la UI y el portapapeles usan texto plano."""
     text = re.sub(r"^#+\s*", "", text, flags=re.MULTILINE)
@@ -140,7 +152,8 @@ class VenueAgent(BaseAgent):
         # Coste estimado (heurístico declarado como tal, no inventado)
         state.venue_cost = round(self._COST_PER_PERSON * state.brief.guests, 2)
         try:
-            state.venues = await places.search_event_venues(state.lat, state.lon)
+            state.venues = await places.search_event_venues(
+                state.lat, state.lon, state.brief.event_type, state.brief.needs)
         except places.PlacesUnavailable:
             self.fallback(state)
             return state
@@ -148,9 +161,8 @@ class VenueAgent(BaseAgent):
         if not state.venues:
             # GUARDARRAÍL: aviso explícito, no datos inventados
             state.warnings.append(
-                "No se encontraron locales para eventos en OSM en esta ciudad. "
-                "Puede que el radio de búsqueda sea pequeño o la cobertura de OSM "
-                "en esa zona sea limitada. Se mantiene una estimación de coste heurística."
+                "OpenStreetMap no tiene locales adecuados para este evento en la zona. "
+                "Prueba con una ciudad cercana. El coste del local es una estimación."
             )
             logger.warning("VenueAgent: sin resultados OSM para (%.4f, %.4f)", state.lat, state.lon)
 
@@ -201,29 +213,24 @@ class CateringAgent(BaseAgent):
     }
     _DEFAULT_CPP = 50.0
 
-    @staticmethod
-    def _normalize_style(style: str) -> str:
-        """Strips accents and lowercases so 'Rústico' matches 'rustico'."""
-        nfkd = unicodedata.normalize("NFKD", style)
-        return "".join(c for c in nfkd if not unicodedata.combining(c)).lower()
-
     @classmethod
     def cost_per_person(cls, style: str) -> float:
-        return cls._CPP_BY_STYLE.get(cls._normalize_style(style), cls._DEFAULT_CPP)
+        return cls._CPP_BY_STYLE.get(events.plain(style), cls._DEFAULT_CPP)
 
     async def run(self, state: EventState) -> EventState:
         cpp = self.cost_per_person(state.brief.style)
         state.catering_cost = round(cpp * state.brief.guests, 2)
         try:
-            state.restaurants = await places.search_restaurants(state.lat, state.lon)
+            state.restaurants = await places.search_restaurants(
+                state.lat, state.lon, state.brief.needs)
         except places.PlacesUnavailable:
             self.fallback(state)
             return state
 
         if not state.restaurants:
             state.warnings.append(
-                "No se encontraron restaurantes/caterers en OSM. "
-                "La estimación de coste de catering se basa en heurísticos por estilo."
+                "No se encontraron empresas de catering ni restaurantes con contacto en la zona. "
+                "El coste del catering es una estimación por estilo."
             )
 
         logger.info(
@@ -297,8 +304,8 @@ class AgendaAgent(BaseAgent):
 
         prompt = (
             f"Eres un coordinador de eventos experto. "
-            f"Genera un programa detallado (run-of-show) para un evento de estilo '{b.style}' "
-            f"con {b.guests} invitados, celebrado en {venue_name}, {b.city}. Fecha: {b.date}. "
+            f"Genera un programa detallado (run-of-show) para: {_describe(b)}. Estilo '{b.style}', "
+            f"{b.guests} invitados, lugar previsto {venue_name}, {b.city}. Fecha: {b.date}. "
             f"Incluye horarios concretos, nombre de cada actividad y quién es responsable. "
             f"Formato: lista cronológica con 'HH:MM — Actividad (responsable)'. "
             f"Idioma español. Texto plano, sin Markdown. Máximo 400 palabras."
@@ -321,27 +328,16 @@ class AgendaAgent(BaseAgent):
 
     @staticmethod
     def _venue_name(state: EventState) -> str:
-        return state.venues[0]["name"] if state.venues else "el espacio seleccionado"
+        return state.venues[0]["name"] if state.venues else "Lugar por decidir"
 
     def _template_agenda(self, b: EventBrief, venue_name: str) -> str:
-        style_adj = {"rústico": "campestre", "elegante": "de gala", "moderno": "contemporáneo"}.get(
-            b.style.lower(), b.style
-        )
-        return f"""PROGRAMA DEL EVENTO — {b.date.upper()}
-{venue_name} · {b.city} · Estilo {b.style} · {b.guests} invitados
-
-09:00 — Montaje y decoración del espacio (equipo de producción)
-10:30 — Revisión final de catering y protocolo (coordinador/a)
-12:00 — Apertura de puertas · Bienvenida con cóctel de llegada (anfitriones)
-13:00 — Inicio del acto principal (maestro/a de ceremonias)
-13:30 — Presentaciones / ceremonia {style_adj} (protagonistas + MC)
-14:30 — Entrada al comedor · Primer servicio (catering)
-15:30 — Entregas, discursos o actividades centrales (anfitriones)
-16:30 — Postre y café · Música ambiente (DJ / cuarteto)
-17:30 — Actividades de entretenimiento para los invitados (animación)
-19:00 — Brindis oficial y palabras de cierre (anfitriones)
-19:30 — Fotografía grupal y despedida (fotógrafo/a)
-20:00 — Fin del evento · Inicio de desmontaje (equipo de producción)"""
+        event = events.event_type(b.event_type)
+        return "\n".join((
+            f"PROGRAMA — {event.label.upper()} · {b.date.upper()}",
+            f"{venue_name} · {b.city} · {b.guests} invitados",
+            "",
+            *event.schedule,
+        ))
 
 
 # ---------------------------------------------------------------------------
@@ -360,10 +356,11 @@ class GuestAgent(BaseAgent):
         b = state.brief
         venue_name = self._venue_name(state)
 
+        tone = "formal y cordial" if events.event_type(b.event_type).formal else "cálida y cercana"
         prompt = (
-            f"Redacta una invitación elegante y cálida para un evento de estilo '{b.style}' "
-            f"que tendrá lugar en {venue_name}, {b.city}. Fecha: {b.date}. "
-            f"Dirigida a {b.guests} invitados. El tono debe ser acorde al estilo '{b.style}'. "
+            f"Redacta una invitación {tone} para: {_describe(b)}. Estilo '{b.style}'. "
+            f"Lugar previsto: {venue_name or 'por decidir'}, {b.city} (indica que está por confirmar). "
+            f"Fecha: {b.date}. "
             f"Incluye: apertura emotiva, detalles del evento (fecha, lugar, hora aproximada), "
             f"instrucciones de RSVP y cierre memorable. "
             f"Idioma: español. Texto plano, sin Markdown. Máximo 250 palabras."
@@ -386,37 +383,40 @@ class GuestAgent(BaseAgent):
 
     @staticmethod
     def _venue_name(state: EventState) -> str:
-        return state.venues[0]["name"] if state.venues else "nuestro espacio seleccionado"
+        return state.venues[0]["name"] if state.venues else ""
 
     def _template_invitation(self, b: EventBrief, venue_name: str) -> str:
-        return f"""✉ INVITACIÓN
+        event = events.event_type(b.event_type)
+        if event.formal:
+            greeting = "Estimado/a:"
+            rsvp = "Le agradeceremos que confirme su asistencia con 15 días de antelación."
+            closing = "Reciba un cordial saludo,"
+        else:
+            greeting = "¡Hola!"
+            rsvp = "Confírmanos si vienes con 15 días de antelación para poder organizarlo todo."
+            closing = "Con cariño,"
+        # El lugar es una propuesta: nadie lo ha reservado todavía
+        place = f"{venue_name}, {b.city}" if venue_name else b.city
+        return f"""{greeting}
 
-Querido/a invitado/a,
+{event.opening}
 
-Nos complace enormemente convocaros a un {b.style} e inolvidable evento
-que celebraremos en {venue_name}, {b.city}.
+Fecha: {b.date}
+Lugar: {place} (por confirmar)
+Hora: por confirmar
 
-Rodeados de quienes más queremos, compartiremos
-una jornada diseñada con todo el cariño del mundo. Cada detalle ha sido
-pensado para que viváis una experiencia única e irrepetible.
+{rsvp}
 
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  📅 Fecha:   {b.date}
-  📍 Lugar:   {venue_name}
-  🏙  Ciudad:  {b.city}
-  👥 Aforo:   {b.guests} personas
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-Os pedimos que confirmáis vuestra asistencia antes de 15 días previos
-al evento, para poder organizarlo todo con el mimo que os merecéis.
-
-Con todo nuestro cariño,
-El equipo organizador"""
+{closing}
+[Nombre de quien invita]"""
 
 
 # ---------------------------------------------------------------------------
 # Agente Crítico / Validador
 # ---------------------------------------------------------------------------
+
+_WEAK_FIT = 40  # por debajo, la clase de local solo sirve a falta de algo mejor
+
 
 class CriticAgent:
     """
@@ -489,6 +489,26 @@ class CriticAgent:
                     )
                     suggestions.append("Busca un local con mayor aforo.")
             pending.append(f"La disponibilidad y el precio real de «{venue['name']}».")
+            for need in state.brief.needs:
+                if need not in events.CATERING_NEEDS and need not in venue.get("needs_met", ()):
+                    pending.append(
+                        f"El requisito «{events.NEEDS[need].label}» en «{venue['name']}»: "
+                        "no consta en OpenStreetMap."
+                    )
+            if venue.get("kind") == "hotel":
+                pending.append(f"Si «{venue['name']}» acoge este tipo de eventos: es un hotel.")
+            if venue.get("fit", 100) < _WEAK_FIT:
+                event = events.event_type(state.brief.event_type).label
+                issues.append(
+                    f"No hay locales específicos para {event} en la zona. "
+                    f"«{venue['name']}» es la opción más cercana a lo que buscas ({venue['type'].lower()})."
+                )
+                suggestions.append("Prueba con una ciudad mayor cercana.")
+
+        for need in state.brief.needs:
+            if need in events.CATERING_NEEDS and not any(
+                    need in r.get("needs_met", ()) for r in state.restaurants):
+                pending.append(f"Que el catering ofrezca {events.NEEDS[need].label}.")
 
         # ── COMPLETITUD ─────────────────────────────────────────────────────
         if state.venues_unavailable:

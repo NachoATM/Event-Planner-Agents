@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+import events
 import orchestrator
 import parsing
 from agents import UNKNOWN_DATE, CateringAgent, CostAgent, CriticAgent, EventBrief, EventState
@@ -24,6 +25,11 @@ from services import geocoding, places
 logging.disable(logging.CRITICAL)  # sin ruido en consola ni en logs/app.log
 
 VENUE = {"name": "Sala Azul", "capacity": "N/D"}
+
+
+def osm(name, lat=1.0, lon=1.0, **tags):
+    tags = {k.replace("__", ":"): v for k, v in tags.items()}
+    return {"type": "node", "id": 1, "lat": lat, "lon": lon, "tags": {"name": name, **tags}}
 
 
 def llm_returns(text):
@@ -98,6 +104,8 @@ class Parsing(unittest.IsolatedAsyncioTestCase):
             "Boda para 80, en Málaga": 80,
             "cena para unas 30": 30,
             "60 invitadas": 60,
+            "Cumpleaños de 8 años, 25 niños": 25,
+            "10 niños y 80 invitados": 80,
             "presupuesto para 15.000 €": None,
             "boda para 2027": None,
             "retiro para 3 días": None,
@@ -162,6 +170,7 @@ class Parsing(unittest.IsolatedAsyncioTestCase):
             brief = await parse_brief("Boda de 80 personas")
         self.assertEqual((brief.city, brief.date), ("", UNKNOWN_DATE))
         self.assertEqual(brief.assumed, ["budget", "style"])
+        self.assertEqual(brief.event_type, "boda")
 
     async def test_llm_fills_what_rules_miss(self):
         output = '{"city": "cuenca", "guests": 80, "budget": 9000, "date": "Semana Santa", "style": "hippie"}'
@@ -193,6 +202,91 @@ class Parsing(unittest.IsolatedAsyncioTestCase):
                 brief = await parse_brief("Boda en Sevilla")
                 self.assertEqual(brief.city, "Sevilla")
                 self.assertIn(brief.guests, (50, 80))
+
+
+class Events(unittest.TestCase):
+    def test_event_type(self):
+        cases = {
+            "Boda de 80 personas con cena": "boda",
+            "Catering y cena para nuestras bodas de oro": "familiar",
+            "cena de cumpleaños": "cumpleanos",
+            "Primera comunión de Ana": "familiar",
+            "cena de empresa": "cena",
+            "evento de empresa con cena": "empresa",
+            "congreso con comida incluida": "congreso",
+            "jornadas de la comunidad": "congreso",
+            "algo en Cádiz": None,
+        }
+        for text, expected in cases.items():
+            with self.subTest(text):
+                self.assertEqual(events.find_event_type(text), expected)
+
+    def test_needs(self):
+        cases = {
+            "con jardín y parking": ["exterior", "aparcamiento"],
+            "acceso en silla de ruedas, menú vegano": ["accesible", "vegetariano"],
+            "cumpleaños de 8 años": ["infantil"],
+            "cumpleaños de 48 años sin jardín": [],
+            "no necesitamos alojamiento": [],
+        }
+        for text, expected in cases.items():
+            with self.subTest(text):
+                self.assertEqual(events.find_needs(text), expected)
+
+    def test_every_venue_kind_exists(self):
+        for event in (*events.EVENT_TYPES.values(), events.GENERIC):
+            self.assertLessEqual(set(event.venues), set(places.VENUE_KINDS))
+
+
+class Ranking(unittest.IsolatedAsyncioTestCase):
+    async def names(self, elements, event_key, needs=(), search=places.search_event_venues):
+        args = (event_key, list(needs)) if search is places.search_event_venues else (list(needs),)
+        with patch.object(places, "_search", AsyncMock(return_value=elements)):
+            return [p["name"] for p in await search(1.0, 1.0, *args)]
+
+    async def test_order_depends_on_event_type(self):
+        elements = [
+            osm("Centro Social", amenity="community_centre"),
+            osm("Hotel Sol", tourism="hotel", website="https://x.es"),
+            osm("Palacio de Congresos", amenity="conference_centre"),
+            osm("Finca Azul", amenity="events_venue"),
+        ]
+        self.assertEqual(await self.names(elements, "boda"), ["Finca Azul", "Hotel Sol", "Centro Social"])
+        self.assertEqual((await self.names(elements, "congreso"))[0], "Palacio de Congresos")
+
+    async def test_unsuitable_places_are_dropped(self):
+        elements = [
+            osm("Tanatorio Sur", amenity="community_centre"),
+            osm("Centro de Mayores", amenity="community_centre"),
+            osm("Salón de actos", amenity="events_venue"),
+            osm("Circus Kids", amenity="events_venue"),
+            osm("Hostal Paco", tourism="hotel", website="https://x.es"),
+        ]
+        self.assertEqual(await self.names(elements, "boda"), [])
+        with patch.object(places, "_search", AsyncMock(return_value=elements)):
+            found = await places.search_event_venues(1.0, 1.0, "cumpleanos", ["infantil"])
+        self.assertEqual([(v["name"], v["needs_met"]) for v in found], [("Circus Kids", ["infantil"])])
+
+    async def test_confirmed_needs_and_distance_count(self):
+        far = osm("Lejos", lat=1.08, amenity="events_venue")
+        near = osm("Cerca", amenity="events_venue")
+        garden = osm("Jardín", lat=1.08, amenity="events_venue", outdoor_seating="yes")
+        self.assertEqual(await self.names([far, near], "boda"), ["Cerca", "Lejos"])
+        self.assertEqual((await self.names([near, garden], "boda", ["exterior"]))[0], "Jardín")
+
+    async def test_caterers_before_restaurants(self):
+        elements = [
+            osm("Burger", amenity="restaurant", phone="1", cuisine="burger"),
+            osm("Casa Pepe", amenity="restaurant", website="https://x.es", cuisine="regional"),
+            osm("Catering Lupe", craft="caterer"),
+        ]
+        self.assertEqual(
+            await self.names(elements, "", search=places.search_restaurants), ["Catering Lupe", "Casa Pepe"])
+
+    async def test_website_must_be_http(self):
+        elements = [osm("Sala", amenity="events_venue", website="javascript:alert(1)")]
+        with patch.object(places, "_search", AsyncMock(return_value=elements)):
+            self.assertEqual((await places.search_event_venues(1, 1))[0]["website"], "")
 
 
 class Critic(unittest.IsolatedAsyncioTestCase):
@@ -233,6 +327,15 @@ class Critic(unittest.IsolatedAsyncioTestCase):
         validation = (await self.validate(budget=50_000, venues=venues)).validation
         self.assertIn("capacidad", validation["issues"][0])
 
+    async def test_unconfirmed_needs_and_weak_venue_are_reported(self):
+        venue = {"name": "Centro Cívico", "type": "Centro comunitario", "fit": 10}
+        state = await self.validate(budget=50_000, venues=[venue])
+        self.assertIn("No hay locales específicos", state.validation["issues"][0])
+        state.brief.needs = ["exterior", "vegetariano"]
+        pending = " ".join((await CriticAgent().run(state)).validation["pending"])
+        self.assertIn("jardín", pending)
+        self.assertIn("vegetarianas", pending)
+
     async def test_no_contradiction_without_venues(self):
         validation = (await self.validate(budget=50_000, venues=[])).validation
         self.assertEqual(validation["status"], "REQUIERE REVISIÓN")
@@ -248,7 +351,7 @@ class Services(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(delay.stop)
 
     async def test_overpass_failure_is_not_cached(self):
-        element = {"type": "node", "id": 1, "lat": 1, "lon": 1, "tags": {"name": "Sala"}}
+        element = osm("Sala", amenity="events_venue")
         mock, calls = http_returns(
             places, httpx.Response(504), httpx.ConnectError("x"),
             httpx.Response(200, json={"elements": [element]}))
@@ -323,12 +426,33 @@ class Pipeline(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(down["venues_unavailable"])
         self.assertIn("no responde", down["warnings"][0])
         self.assertFalse(empty["venues_unavailable"])
-        self.assertIn("No se encontraron", empty["warnings"][0])
+        self.assertIn("no tiene locales adecuados", empty["warnings"][0])
 
     async def test_assumed_budget_is_not_validated(self):
         validation = (await self.run_plan("Boda en Valencia, 20 personas"))[-1]["data"]["validation"]
         self.assertIn("supuesto", validation["pending"][0])
         self.assertNotIn("presupuesto", validation["summary"])
+
+    async def test_templates_differ_by_event_type(self):
+        wedding = (await self.run_plan("Boda en Valencia"))[-1]["data"]
+        congress = (await self.run_plan("Congreso en Valencia"))[-1]["data"]
+        self.assertIn("Ceremonia", wedding["agenda"])
+        self.assertIn("Nos casamos", wedding["invitation"])
+        self.assertIn("Acreditación", congress["agenda"])
+        self.assertIn("Estimado/a", congress["invitation"])
+        self.assertIn("por confirmar", wedding["invitation"])
+
+    async def test_prompts_carry_type_needs_and_original_text(self):
+        text = "Boda en Valencia con jardín y música celta"
+        generate = AsyncMock(return_value="")
+        with patch("services.llm.generate", generate), \
+                patch("services.geocoding.geocode_city", AsyncMock(return_value=(39.4, -0.3))), \
+                patch("services.places.search_event_venues", AsyncMock(return_value=[VENUE])), \
+                patch("services.places.search_restaurants", AsyncMock(return_value=[])):
+            _ = [e async for e in Orchestrator().run(text)]
+        for call in generate.await_args_list[1:]:
+            for expected in ("boda", "jardín o espacio exterior", text):
+                self.assertIn(expected, call.args[0])
 
     async def test_past_date_is_rejected(self):
         event = (await self.run_plan("Boda en Valencia en mayo de 2020"))[-1]
@@ -349,7 +473,7 @@ class Pipeline(unittest.IsolatedAsyncioTestCase):
             events = [e async for e in Orchestrator().run("Boda en Valencia, 80 personas")]
         plan = events[-1]["data"]
         self.assertEqual(events[-1]["type"], "complete")
-        self.assertEqual(plan["venues"], [VENUE])
+        self.assertEqual([v["name"] for v in plan["venues"]], ["Sala Azul"])
         self.assertTrue(plan["restaurants_unavailable"])
         self.assertGreater(plan["total_cost"], 0)
         self.assertEqual((plan["agenda_source"], plan["invitation_source"]), ("template", "template"))

@@ -81,8 +81,8 @@ graph TD
 | **3** | `VenueAgent` | Overpass API | Aviso en UI + coste estimado por persona |
 | **4** | `CateringAgent` | Overpass API | Aviso en UI + coste base por estilo |
 | **5** | `CostAgent` | Aritmética pura | *No usa LLM: suma determinista sobre tarifas estimadas* |
-| **6** | `AgendaAgent` | LLM (Ollama) | Plantilla cronológica determinista |
-| **7** | `GuestAgent` | LLM (Ollama) | Plantilla única con los datos del evento |
+| **6** | `AgendaAgent` | LLM (Ollama) | Programa propio de cada tipo de evento |
+| **7** | `GuestAgent` | LLM (Ollama) | Plantilla formal o cercana según el tipo de evento |
 | **8** | `CriticAgent` | Lógica interna (Python) | *No usa LLM: separa problemas y puntos por comprobar* |
 
 ---
@@ -208,10 +208,11 @@ Para garantizar respuestas fiables y evitar las alucinaciones típicas de los LL
 2. 🧮 **Presupuestos Blindados:** La matemática del coste jamás se delega al LLM. El `CostAgent` opera mediante lógica aritmética determinista en Python.
 3. 📉 **Degradación Elegante:** Si Ollama no responde, el plan se completa con reglas y plantillas, y la interfaz lo indica.
 4. ⚠️ **Aviso Legal Automatizado:** Todo plan generado incluye el disclaimer obligatorio: *"Nada aquí constituye una reserva real"*.
-5. 🔗 **Trazabilidad:** Cada local propuesto incluye el enlace a su ficha en `openstreetmap.org`.
-6. ⚖️ **Validación del Crítico:** El `CriticAgent` revisa presupuesto, aforo y completitud, y enumera lo que no ha podido comprobar. No aprueba ni rehace el plan: la decisión es del usuario.
-7. ⏱️ **Protección contra Bloqueos:** Cada paso tiene un límite de tiempo. Si lo agota se usa su alternativa y se conserva todo lo ya calculado.
-8. 🛑 **Entradas y salidas controladas:** El tamaño del brief está limitado, la salida del LLM se valida antes de usarla (una ciudad o fecha que no esté en el texto se descarta) y los datos externos se escapan al mostrarlos.
+5. 🎯 **Orden explicable:** Los locales se puntúan con reglas, sin IA: tipo de lugar según el evento, requisitos confirmados, datos de contacto y distancia. OpenStreetMap casi nunca indica aforo ni precio, y el plan avisa de lo que hay que confirmar.
+6. 🔗 **Trazabilidad:** Cada local propuesto incluye el enlace a su ficha en `openstreetmap.org`.
+7. ⚖️ **Validación del Crítico:** El `CriticAgent` revisa presupuesto, aforo y completitud, y enumera lo que no ha podido comprobar. No aprueba ni rehace el plan: la decisión es del usuario.
+8. ⏱️ **Protección contra Bloqueos:** Cada paso tiene un límite de tiempo. Si lo agota se usa su alternativa y se conserva todo lo ya calculado.
+9. 🛑 **Entradas y salidas controladas:** El tamaño del brief está limitado, la salida del LLM se valida antes de usarla (una ciudad o fecha que no esté en el texto se descarta) y los datos externos se escapan al mostrarlos.
 
 ---
 
@@ -234,12 +235,13 @@ Para garantizar respuestas fiables y evitar las alucinaciones típicas de los LL
 event-planner-agents/
 ├── main.py                  # Punto de entrada FastAPI (Rutas UI, API y SSE)
 ├── orchestrator.py          # Orquestador: secuencia, límites de tiempo y eventos
+├── events.py                # Tipos de evento y requisitos: palabras, locales, plantillas
 ├── parsing.py               # Texto libre → ficha del evento
 ├── agents.py                # Agentes especialistas, CriticAgent y modelos de datos (dataclasses)
 ├── services/                # Servicios y APIs externas
 │   ├── llm.py               # Conector de Ollama
 │   ├── geocoding.py         # Cliente de Nominatim con caché en memoria integrado
-│   └── places.py            # Cliente de Overpass API con reintentos automáticos
+│   └── places.py            # Cliente de Overpass API: búsqueda y orden por idoneidad
 ├── static/                  # Frontend de la aplicación
 │   ├── index.html           # Estructura de la página
 │   ├── app.css / app.js     # Estilos y lógica (JavaScript sin framework)

@@ -199,8 +199,12 @@ function renderResults(data) {
 
   renderBriefCard(data.brief);
   renderMap(data);
-  renderVenues(data.venues, data.venues_unavailable);
-  renderRestaurants(data.restaurants, data.restaurants_unavailable);
+  renderPlaces("venues-list", data.venues, data.venues_unavailable,
+    "OpenStreetMap no tiene locales adecuados en esta zona. Prueba con una ciudad cercana.",
+    v => [v.type, v.capacity !== "N/D" ? `Aforo: ${v.capacity}` : "Aforo sin confirmar"]);
+  renderPlaces("restaurants-list", data.restaurants, data.restaurants_unavailable,
+    "No se han encontrado empresas de catering ni restaurantes con contacto en la zona.",
+    r => [r.type, r.cuisine]);
   renderBudget(data);
   renderText("agenda", data.agenda, data.agenda_source, "Sin programa generado");
   renderText("invite", data.invitation, data.invitation_source, "Sin invitación generada");
@@ -223,11 +227,13 @@ function renderBriefCard(b) {
       <span class="chip-label">${label}</span> ${escHtml(value)}${assumed ? " <em>supuesto</em>" : ""}</span>`;
   };
   chips.innerHTML = `
+    ${chip("event_type", "Tipo", b.event_type)}
     ${chip("city", "Ciudad", b.city)}
     ${chip("guests", "Invitados", fmtNum(b.guests))}
     ${chip("budget", "Presupuesto", `€${fmtNum(b.budget)}`)}
     ${chip("date", "Fecha", b.date)}
     ${chip("style", "Estilo", b.style)}
+    ${b.needs.length ? chip("needs", "Requisitos", b.needs.join(", ")) : ""}
     ${llmTag}`;
   document.getElementById("assumed-note").textContent = b.assumed.length
     ? "Los datos supuestos no estaban en tu texto. Añádelos y vuelve a planificar para ajustar el plan."
@@ -292,7 +298,7 @@ function addMapMarkers(venues, restaurants, fallbackCoords) {
     bounds.push([lat, lon]);
     L.marker([lat, lon], { icon: restIcon })
       .addTo(leafletMap)
-      .bindPopup(`<b>${escHtml(r.name)}</b><br><i>${escHtml(r.cuisine)}</i><br>
+      .bindPopup(`<b>${escHtml(r.name)}</b><br><i>${escHtml(r.type)}</i><br>
         <a href="${escHtml(r.osm_url)}" target="_blank" style="font-size:.75rem;color:#c9a227">Ver en OpenStreetMap ↗</a>`);
   });
 
@@ -301,49 +307,34 @@ function addMapMarkers(venues, restaurants, fallbackCoords) {
   }
 }
 
-/* Locales */
-function renderVenues(venues, unavailable) {
-  const list = document.getElementById("venues-list");
-  list.innerHTML = "";
-  if (!venues || venues.length === 0) {
-    list.innerHTML = unavailable ? SERVICE_DOWN_HTML : `<p class="no-results">No se encontraron locales en OpenStreetMap para esta zona. Prueba a ampliar el radio de búsqueda (SEARCH_RADIUS_METERS en .env).</p>`;
-    return;
-  }
-  venues.forEach(v => {
-    const card = document.createElement("div");
-    card.className = "place-card";
-    card.innerHTML = `
-      <div class="place-name">${escHtml(v.name)} <span class="source-tag">OSM</span></div>
-      <div class="place-meta">
-        <span>📍 ${escHtml(v.address || "—")}</span>
-        ${v.capacity !== "N/D" ? `<span>👥 Aforo: ${escHtml(v.capacity)}</span>` : ""}
-        ${v.phone ? `<span>📞 ${escHtml(v.phone)}</span>` : ""}
-      </div>
-      <a class="place-osm" href="${escHtml(v.osm_url)}" target="_blank">Verificar en OpenStreetMap ↗</a>`;
-    list.appendChild(card);
-  });
+/* Locales y catering: misma ficha, del más al menos adecuado */
+function placeCard(p, details) {
+  const meta = [
+    ...details,
+    p.distance_km != null ? `a ${p.distance_km.toLocaleString("es-ES")} km del centro` : "",
+    p.address,
+    p.phone,
+  ].filter(Boolean);
+  const card = document.createElement("div");
+  card.className = "place-card";
+  card.innerHTML = `
+    <div class="place-name">${escHtml(p.name)}</div>
+    <div class="place-meta">${meta.map(m => `<span>${escHtml(m)}</span>`).join("")}</div>
+    ${p.needs_met && p.needs_met.length ? `<div class="place-needs">✓ ${escHtml(p.needs_met.join(", "))}</div>` : ""}
+    <div class="place-links">
+      ${p.website ? `<a class="place-osm" href="${escHtml(p.website)}" target="_blank" rel="noopener noreferrer">Web del local ↗</a>` : ""}
+      <a class="place-osm" href="${escHtml(p.osm_url)}" target="_blank" rel="noopener noreferrer">Ver en OpenStreetMap ↗</a>
+    </div>`;
+  return card;
 }
 
-/* Restaurantes */
-function renderRestaurants(restaurants, unavailable) {
-  const list = document.getElementById("restaurants-list");
+function renderPlaces(listId, places, unavailable, emptyText, details) {
+  const list = document.getElementById(listId);
   list.innerHTML = "";
-  if (!restaurants || restaurants.length === 0) {
-    list.innerHTML = unavailable ? SERVICE_DOWN_HTML : `<p class="no-results">No se encontraron restaurantes en OpenStreetMap. Se mantiene la estimación de coste por cubierto.</p>`;
+  if (places.length) {
+    places.forEach(p => list.appendChild(placeCard(p, details(p))));
   } else {
-    restaurants.forEach(r => {
-      const card = document.createElement("div");
-      card.className = "place-card";
-      card.innerHTML = `
-        <div class="place-name">${escHtml(r.name)} <span class="source-tag">OSM</span></div>
-        <div class="place-meta">
-          <span>🍴 ${escHtml(r.cuisine)}</span>
-          <span>📍 ${escHtml(r.address || "—")}</span>
-          ${r.phone ? `<span>📞 ${escHtml(r.phone)}</span>` : ""}
-        </div>
-        <a class="place-osm" href="${escHtml(r.osm_url)}" target="_blank">Verificar en OpenStreetMap ↗</a>`;
-      list.appendChild(card);
-    });
+    list.innerHTML = unavailable ? SERVICE_DOWN_HTML : `<p class="no-results">${emptyText}</p>`;
   }
 }
 

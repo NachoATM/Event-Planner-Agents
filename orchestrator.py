@@ -35,6 +35,7 @@ from agents import (
     VenueAgent,
     eur,
 )
+from events import NEEDS, event_type
 from parsing import BriefError, parse_brief
 from services import geocoding
 
@@ -54,8 +55,14 @@ def _brief_dict(b: EventBrief) -> dict:
     return {
         "city": b.city, "guests": b.guests, "budget": b.budget,
         "date": b.date, "style": b.style, "llm_used": b.llm_used,
+        "event_type": event_type(b.event_type).label,
+        "needs": [NEEDS[n].label for n in b.needs],
         "assumed": b.assumed,
     }
+
+
+def _with_need_labels(place: dict) -> dict:
+    return {**place, "needs_met": [NEEDS[n].label for n in place.get("needs_met", ())]}
 
 
 def _agent_data(name: str, state: EventState) -> dict:
@@ -84,10 +91,10 @@ def _full_state(state: EventState) -> dict:
     return {
         "brief": _brief_dict(state.brief),
         "coords": {"lat": state.lat, "lon": state.lon},
-        "venues": state.venues,
+        "venues": [_with_need_labels(v) for v in state.venues],
         "venues_unavailable": state.venues_unavailable,
         "venue_cost": state.venue_cost,
-        "restaurants": state.restaurants,
+        "restaurants": [_with_need_labels(r) for r in state.restaurants],
         "restaurants_unavailable": state.restaurants_unavailable,
         "catering_cost": state.catering_cost,
         "total_cost": state.total_cost,
@@ -174,7 +181,8 @@ class Orchestrator:
             yield _error(str(exc), field=exc.field)
             return
         parser_msg = (
-            f"Brief: {brief.city or 'zona sin identificar'} · {brief.guests} inv. · "
+            f"{event_type(brief.event_type).label.capitalize()} · "
+            f"{brief.city or 'zona sin identificar'} · {brief.guests} inv. · "
             f"{eur(brief.budget)} · {brief.date} · estilo {brief.style}"
             + (" · [LLM ✓]" if brief.llm_used else " · [regex fallback]")
         )

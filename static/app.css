@@ -488,6 +488,8 @@ textarea#brief::placeholder { color: var(--ink-soft); }
   flex-wrap: wrap;
   margin-bottom: .4rem;
 }
+.place-links { display: flex; flex-wrap: wrap; gap: .4rem 1rem; }
+.place-needs { color: var(--success); font-size: .78rem; margin-bottom: .4rem; }
 .place-osm {
   font-size: .72rem;
   font-family: 'JetBrains Mono', monospace;

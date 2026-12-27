@@ -11,10 +11,10 @@ import json
 import logging
 import math
 import re
-import unicodedata
 from datetime import date
 from typing import Any
 
+import events
 from agents import UNKNOWN_DATE, EventBrief
 from services import geocoding, llm
 
@@ -45,7 +45,7 @@ _STYLES = {
 }
 
 # Valores usados cuando el texto no indica el dato. La UI los muestra como supuestos.
-_DEFAULTS: dict[str, Any] = {"guests": 50, "budget": 10_000.0, "style": "moderno"}
+_DEFAULTS: dict[str, Any] = {"guests": 50, "budget": 10_000.0, "style": "moderno", "event_type": ""}
 
 
 class BriefError(Exception):
@@ -87,12 +87,6 @@ def _to_number(value: Any) -> float | None:
     return number * 1000 if m.group(2) else number
 
 
-def _plain(text: str) -> str:
-    """Minúsculas y sin tildes, para comparar."""
-    nfkd = unicodedata.normalize("NFKD", text)
-    return "".join(c for c in nfkd if not unicodedata.combining(c)).lower()
-
-
 def _clean_city(value: str) -> str:
     city = re.sub(r"\s+", " ", value).strip(" ,.;")
     return re.sub(r"[\s,]+España$", "", city, flags=re.IGNORECASE).strip(" ,.;")
@@ -127,6 +121,8 @@ def _find_guests(text: str) -> int | None:
         rf"(?<![\d.,])({_NUMBER})\s*"
         r"(?:personas?|invitad[oa]s?|asistentes?|comensales|adultos|amig[oa]s|pax)\b",
         text, re.IGNORECASE,
+    ) or re.search(
+        rf"(?<![\d.,])({_NUMBER})\s*niñ[oa]s\b", text, re.IGNORECASE
     ) or re.search(
         # "para 80", pero no "para 2027", "para 15.000 €" ni "para 3 días"
         rf"\bpara\s+(?:un[oa]s\s+)?(?!20\d\d\b)({_NUMBER})(?![\d.,]*\d)"
@@ -164,7 +160,7 @@ def _find_budget(text: str) -> float | None:
 
 def _find_style(text: str) -> str | None:
     """Primer estilo mencionado, con palabra completa: "informal" no es "formal"."""
-    plain = _plain(text)
+    plain = events.plain(text)
     found = [
         (m.start(), style) for style, forms in _STYLES.items()
         if (m := re.search(rf"\b(?:{forms})(?:s|es)?\b", plain))
@@ -219,7 +215,8 @@ async def _llm_parse(text: str, timeout: float) -> dict:
     prompt = (
         'Extrae del siguiente texto de evento los campos en JSON estricto:\n'
         '{"city": "<ciudad>", "guests": <entero>, "budget": <decimal>, '
-        '"date": "<fecha o periodo>", "style": "<estilo>"}\n'
+        '"date": "<fecha o periodo>", "style": "<estilo>", '
+        f'"event_type": "<uno de: {", ".join(events.EVENT_TYPES)}>"}}\n'
         'Usa null en los campos que el texto no indique.\n'
         f'Texto: "{text}"\n'
         'Responde SOLO con el JSON, sin texto adicional ni bloques de código.'
@@ -248,8 +245,10 @@ def _clean_llm_data(data: dict, text: str) -> dict:
         # "<ciudad>" es la plantilla del prompt devuelta sin rellenar
         if isinstance(value, str) and value.strip() and "<" not in value:
             clean[key] = _clean_city(value) if key == "city" else value.strip()
+    if data.get("event_type") in list(events.EVENT_TYPES):
+        clean["event_type"] = data["event_type"]
     for key in ("city", "date"):
-        if key in clean and _plain(clean[key]) not in _plain(text):
+        if key in clean and events.plain(clean[key]) not in events.plain(text):
             logger.warning("Se descarta %s=%r del LLM: no está en el texto", key, clean[key])
             del clean[key]
     return clean
@@ -279,6 +278,7 @@ async def parse_brief(
 
     llm_data = await _llm_parse(raw_text, llm_timeout)
     found = {
+        "event_type": events.find_event_type(raw_text),
         "guests": _find_guests(raw_text),
         "budget": _find_budget(raw_text),
         "style": _find_style(raw_text),
@@ -293,12 +293,12 @@ async def parse_brief(
         budget=float(values["budget"]),
         date=event_date or llm_data.get("date") or UNKNOWN_DATE,
         style=values["style"],
+        event_type=values["event_type"],
+        needs=events.find_needs(raw_text),
         raw_text=raw_text,
         llm_used=bool(llm_data),
         assumed=assumed,
     )
-    logger.info(
-        "parse_brief: city=%s guests=%d budget=%.0f date=%s style=%s llm=%s supuestos=%s",
-        brief.city, brief.guests, brief.budget, brief.date, brief.style, brief.llm_used, assumed,
-    )
+    # Sin raw_text: puede contener datos personales y no hacen falta en el log
+    logger.info("Brief: %s", {k: v for k, v in vars(brief).items() if k != "raw_text"})
     return brief
