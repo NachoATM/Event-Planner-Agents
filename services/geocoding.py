@@ -4,8 +4,8 @@ usando Nominatim de OpenStreetMap. Sin API key.
 
 Política de uso: incluimos User-Agent descriptivo tal como exige Nominatim.
 
-Fallback: tabla de ciudades españolas comunes → siempre devuelve coordenadas
-válidas, nunca (0, 0).
+Fallback: tabla de ciudades españolas comunes. Si la zona no se reconoce se lanza
+GeocodingError: nunca se sustituye por otra ciudad sin avisar al usuario.
 """
 
 import logging
@@ -25,6 +25,10 @@ _HEADERS = {"User-Agent": "EventPlannerAgents/1.0 (event-planning-demo)"}
 # Simple in-memory cache: city_key → (lat, lon, expires_at)
 _GEO_CACHE: dict[str, tuple[float, float, float]] = {}
 _GEO_CACHE_TTL = 3600  # 1 hour
+
+# Clases de Nominatim que representan una zona. Descarta calles, paradas, comercios…
+# ("París, España" devuelve una calle de Tarragona).
+_AREA_CLASSES = {"place", "boundary", "natural"}
 
 # Coordenadas de respaldo para ciudades españolas frecuentes
 _FALLBACK: dict[str, Tuple[float, float]] = {
@@ -75,10 +79,20 @@ _FALLBACK: dict[str, Tuple[float, float]] = {
 }
 
 
+class GeocodingError(Exception):
+    """La zona no se pudo situar. El mensaje está redactado para el usuario."""
+
+
+def known_cities() -> tuple[str, ...]:
+    """Zonas de la tabla local, de la más larga a la más corta."""
+    return tuple(sorted(_FALLBACK, key=len, reverse=True))
+
+
 async def geocode_city(city: str) -> Tuple[float, float]:
     """
     Devuelve (lat, lon) para la ciudad indicada.
-    Prioridad: cache → Nominatim restringido a España → tabla de fallback → Madrid.
+    Prioridad: cache → Nominatim restringido a España → tabla de fallback.
+    Lanza GeocodingError si ninguna fuente reconoce la zona.
     """
     city_key = city.lower().strip()
 
@@ -88,6 +102,7 @@ async def geocode_city(city: str) -> Tuple[float, float]:
         logger.info("Geocode cache hit para '%s'", city_key)
         return cached[0], cached[1]
 
+    service_failed = False
     try:
         async with httpx.AsyncClient(timeout=10.0, headers=_HEADERS) as client:
             resp = await client.get(
@@ -95,33 +110,34 @@ async def geocode_city(city: str) -> Tuple[float, float]:
                 params={
                     "q": f"{city}, España",
                     "format": "json",
-                    "limit": 1,
+                    "limit": 5,
                     "countrycodes": "es",
                     "addressdetails": 1,
                 },
             )
             resp.raise_for_status()
-            results = resp.json()
+            results = [r for r in resp.json() if r.get("class") in _AREA_CLASSES]
             if results:
                 lat, lon = float(results[0]["lat"]), float(results[0]["lon"])
                 logger.info("Nominatim: '%s' → (%.4f, %.4f)", city, lat, lon)
                 _GEO_CACHE[city_key] = (lat, lon, time.monotonic() + _GEO_CACHE_TTL)
                 return lat, lon
     except Exception as exc:
+        service_failed = True
         logger.warning("Nominatim error para '%s': %s", city, exc)
 
-    # Fallback 1: tabla local
+    # Fallback: tabla local, solo con coincidencia exacta
     if city_key in _FALLBACK:
         coords = _FALLBACK[city_key]
         logger.info("Usando coords de fallback para '%s': %s", city, coords)
         return coords
 
-    # Fallback 2: buscar coincidencia parcial
-    for key, coords in _FALLBACK.items():
-        if key in city_key or city_key in key:
-            logger.info("Coincidencia parcial '%s' → '%s'", city, key)
-            return coords
-
-    # Fallback final: Madrid
-    logger.warning("Ciudad desconocida '%s', usando Madrid", city)
-    return _FALLBACK["madrid"]
+    if service_failed:
+        raise GeocodingError(
+            f"No se pudo localizar «{city}» porque el servicio de mapas no responde. "
+            "Inténtalo de nuevo en unos minutos."
+        )
+    raise GeocodingError(
+        f"No se encontró la zona «{city}» en España. "
+        "Revisa el nombre o indica una ciudad cercana en el campo Zona."
+    )

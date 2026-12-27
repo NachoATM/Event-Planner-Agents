@@ -111,7 +111,11 @@ async def plan_event(req: PlanRequest):
         except Exception as exc:
             logger.exception("Error catastrófico en el orquestador")
             error_payload = json.dumps(
-                {"type": "error", "message": f"Error interno: {exc}"},
+                {
+                    "type": "error",
+                    "message": "Ha fallado la preparación del plan "
+                               f"({type(exc).__name__}). El detalle está en logs/app.log.",
+                },
                 ensure_ascii=False,
             )
             yield f"data: {error_payload}\n\n"

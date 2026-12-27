@@ -410,8 +410,8 @@
     .legend-restaurant .legend-dot { background: #c9a227; }
 
     /* Columnas locales / catering */
-    .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 1.5rem; }
-    @media (max-width: 800px) { .two-col { grid-template-columns: 1fr; } }
+    .two-col { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.5rem; }
+    @media (max-width: 800px) { .two-col { grid-template-columns: minmax(0, 1fr); } }
 
     .result-section {
       background: white;
@@ -560,6 +560,7 @@
       line-height: 1.7;
       color: var(--ink-mid);
       white-space: pre-wrap;
+      overflow-wrap: anywhere;
       font-family: 'Inter', sans-serif;
       background: var(--cream);
       border-radius: 8px;
@@ -588,6 +589,7 @@
       margin-bottom: 1rem;
     }
     .vs-ok  { background: rgba(45,122,79,.12);  color: var(--success); }
+    .vs-pending { background: rgba(184,108,10,.12); color: #8f5307; }
     .vs-bad { background: rgba(184,50,50,.12);  color: var(--error); }
     .validation-list { margin-left: 1rem; }
     .validation-list li { font-size: .84rem; color: var(--ink-mid); margin-bottom: .3rem; }
@@ -646,6 +648,31 @@
     .copy-btn:hover { background: var(--cream-dark); color: var(--ink); }
     .copy-btn.copied { color: var(--success); border-color: var(--success); }
 
+    /* ── Error visible junto al formulario ─────────────────────────────────── */
+    .error-box {
+      background: rgba(184,50,50,.08);
+      border: 1px solid rgba(184,50,50,.35);
+      border-radius: 10px;
+      color: var(--error);
+      font-size: .9rem;
+      margin-top: 1rem;
+      padding: .8rem 1rem;
+    }
+    .error-box:empty { display: none; }
+    .field input[aria-invalid="true"], textarea[aria-invalid="true"] { border-color: var(--error); }
+
+    /* ── Móvil ─────────────────────────────────────────────────────────────── */
+    @media (max-width: 600px) {
+      .app-header { padding: 0 1rem; }
+      .header-inner { gap: .75rem; }
+      .logo-sub { display: none; }
+      .logo-title { display: block; line-height: 1.25; }
+      .status-badge { font-size: .65rem; line-height: 1.4; text-align: center; }
+      .page-body { padding: 1.25rem 1rem 3rem; }
+      .input-section, .orchestration-section, .brief-card,
+      .result-section, .validation-card { padding: 1.25rem; }
+    }
+
     /* Scrollbar elegante */
     ::-webkit-scrollbar { width: 6px; }
     ::-webkit-scrollbar-track { background: transparent; }
@@ -682,11 +709,11 @@
     <div class="char-counter"><span id="brief-chars">0</span> / 2000</div>
     <div class="field-grid">
       <div class="field">
-        <label for="city">Zona en España</label>
-        <input id="city" type="text" value="Madrid" placeholder="Ej: Costa Brava, Cádiz, Ribadesella, Salamanca">
+        <label for="city">Zona en España (si no está en el texto)</label>
+        <input id="city" type="text" maxlength="100" placeholder="Ej: Costa Brava, Cádiz, Ribadesella, Salamanca">
       </div>
       <div class="field">
-        <label for="event-date">Fecha</label>
+        <label for="event-date">Fecha (opcional)</label>
         <input id="event-date" type="date">
       </div>
     </div>
@@ -697,6 +724,7 @@
         <span class="spin">⟳</span>
       </button>
     </div>
+    <div class="error-box" id="error-box" role="alert"></div>
   </section>
 
   <!-- ORQUESTACIÓN EN VIVO (oculta hasta que empiece) -->
@@ -796,7 +824,7 @@
     <!-- Validación -->
     <div class="validation-card" id="validation-card">
       <div class="section-head">
-        <div class="section-icon icon-critic">✅</div>
+        <div class="section-icon icon-critic">⚖</div>
         <div>
           <div class="section-title">Informe del Agente Crítico</div>
           <div class="section-sub">Validación de coherencia y guardarraíles</div>
@@ -844,6 +872,9 @@ const AGENT_LABELS = {
   critic:       { icon: "✓", label: "Ag. Crítico"   },
 };
 
+const SERVICE_DOWN_HTML =
+  `<p class="no-results">OpenStreetMap no responde ahora mismo. Vuelve a generar el plan en unos minutos.</p>`;
+
 let leafletMap = null;
 
 /* ============================================================
@@ -887,30 +918,32 @@ async function startPlan() {
   const briefText = document.getElementById("brief").value.trim();
   const city = document.getElementById("city").value.trim();
   const date = document.getElementById("event-date").value;
-  if (!briefText && !city) {
-    briefEl.focus();
-    briefEl.style.outline = "2px solid var(--error)";
-    setTimeout(() => { briefEl.style.outline = ""; }, 1800);
+  clearError();
+  if (!briefText) {
+    showGlobalError("Describe el evento antes de planificarlo.", "brief");
     return;
   }
 
   // Reset UI
   resetUI();
   setLoading(true);
+  let finished = false; // true al recibir "complete" o "error"
 
   try {
     const response = await fetch("/plan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        brief: briefText || "Evento en España",
+        brief: briefText,
         city,
         date,
       }),
     });
 
     if (!response.ok) {
-      throw new Error(`HTTP ${response.status}`);
+      finished = true;
+      await showHttpError(response);
+      return;
     }
 
     // Leer el stream SSE línea a línea
@@ -931,18 +964,21 @@ async function startPlan() {
         if (!part.trim()) continue;
         for (const line of part.split("\n")) {
           if (line.startsWith("data: ")) {
-            try {
-              const event = JSON.parse(line.slice(6));
-              handleEvent(event);
-            } catch (e) {
-              console.warn("SSE parse error:", e, line);
-            }
+            const event = JSON.parse(line.slice(6));
+            if (event.type !== "step") finished = true;
+            handleEvent(event);
           }
         }
       }
     }
+    if (!finished) {
+      showGlobalError("La conexión se cortó antes de terminar el plan. Vuelve a intentarlo.");
+    }
   } catch (err) {
-    showGlobalError(`Error de conexión: ${err.message}`);
+    console.error(err);
+    showGlobalError(finished
+      ? `El plan se generó, pero no se ha podido mostrar completo (${err.message}).`
+      : "No se ha podido conectar con el servidor. Comprueba que la aplicación está en marcha y vuelve a intentarlo.");
   } finally {
     setLoading(false);
     stopPulse();
@@ -958,7 +994,7 @@ function handleEvent(evt) {
   } else if (evt.type === "complete") {
     renderResults(evt.data);
   } else if (evt.type === "error") {
-    showGlobalError(evt.message);
+    showGlobalError(evt.message, evt.field);
   }
 }
 
@@ -990,7 +1026,7 @@ function renderTimelineStep(evt) {
     <div class="tl-body">
       <div class="tl-agent">${info.label}</div>
       <div class="tl-msg">${escHtml(evt.message)}</div>
-      ${dataStr ? `<div class="tl-data">${dataStr}</div>` : ""}
+      ${dataStr ? `<div class="tl-data">${escHtml(dataStr)}</div>` : ""}
     </div>`;
 }
 
@@ -998,7 +1034,7 @@ function formatStepData(agent, data) {
   if (!data || Object.keys(data).length === 0) return "";
   const d = data;
   if (agent === "geocoder")  return `${d.lat}°N · ${d.lon}°E`;
-  if (agent === "parser")    return `${d.city} · ${d.guests} inv. · €${fmtNum(d.budget)} · ${d.date}`;
+  if (agent === "parser")    return `${d.city || "zona sin identificar"} · ${d.guests} inv. · €${fmtNum(d.budget)} · ${d.date}`;
   if (agent === "venue")     return `${d.count} locales · €${fmtNum(d.cost)} estimado`;
   if (agent === "catering")  return `${d.count} restaurantes · €${fmtNum(d.cost)} estimado`;
   if (agent === "cost")      return `Total €${fmtNum(d.total)} / €${fmtNum(d.budget)} · ${d.within_budget ? "✓ OK" : "✗ Excedido"}`;
@@ -1017,8 +1053,8 @@ function renderResults(data) {
 
   renderBriefCard(data.brief);
   initMap(data.coords.lat, data.coords.lon);
-  renderVenues(data.venues, data.coords);
-  renderRestaurants(data.restaurants, data.coords);
+  renderVenues(data.venues, data.coords, data.venues_unavailable);
+  renderRestaurants(data.restaurants, data.coords, data.restaurants_unavailable);
   renderBudget(data);
   renderAgenda(data.agenda);
   renderInvitation(data.invitation);
@@ -1080,7 +1116,7 @@ function addMapMarkers(venues, restaurants, fallbackCoords) {
     L.marker([lat, lon], { icon: venueIcon })
       .addTo(leafletMap)
       .bindPopup(`<b>${escHtml(v.name)}</b><br><i>${escHtml(v.type)}</i><br>
-        <a href="${v.osm_url}" target="_blank" style="font-size:.75rem;color:#3d6b3d">Ver en OpenStreetMap ↗</a>`);
+        <a href="${escHtml(v.osm_url)}" target="_blank" style="font-size:.75rem;color:#3d6b3d">Ver en OpenStreetMap ↗</a>`);
   });
 
   restaurants.forEach(r => {
@@ -1090,7 +1126,7 @@ function addMapMarkers(venues, restaurants, fallbackCoords) {
     L.marker([lat, lon], { icon: restIcon })
       .addTo(leafletMap)
       .bindPopup(`<b>${escHtml(r.name)}</b><br><i>${escHtml(r.cuisine)}</i><br>
-        <a href="${r.osm_url}" target="_blank" style="font-size:.75rem;color:#c9a227">Ver en OpenStreetMap ↗</a>`);
+        <a href="${escHtml(r.osm_url)}" target="_blank" style="font-size:.75rem;color:#c9a227">Ver en OpenStreetMap ↗</a>`);
   });
 
   if (bounds.length > 0) {
@@ -1099,11 +1135,11 @@ function addMapMarkers(venues, restaurants, fallbackCoords) {
 }
 
 /* Locales */
-function renderVenues(venues, coords) {
+function renderVenues(venues, coords, unavailable) {
   const list = document.getElementById("venues-list");
   list.innerHTML = "";
   if (!venues || venues.length === 0) {
-    list.innerHTML = `<p class="no-results">No se encontraron locales en OpenStreetMap para esta zona. Prueba a ampliar el radio de búsqueda (SEARCH_RADIUS_METERS en .env).</p>`;
+    list.innerHTML = unavailable ? SERVICE_DOWN_HTML : `<p class="no-results">No se encontraron locales en OpenStreetMap para esta zona. Prueba a ampliar el radio de búsqueda (SEARCH_RADIUS_METERS en .env).</p>`;
     return;
   }
   venues.forEach(v => {
@@ -1113,10 +1149,10 @@ function renderVenues(venues, coords) {
       <div class="place-name">${escHtml(v.name)} <span class="source-tag">OSM</span></div>
       <div class="place-meta">
         <span>📍 ${escHtml(v.address || "—")}</span>
-        ${v.capacity !== "N/D" ? `<span>👥 Aforo: ${v.capacity}</span>` : ""}
+        ${v.capacity !== "N/D" ? `<span>👥 Aforo: ${escHtml(v.capacity)}</span>` : ""}
         ${v.phone ? `<span>📞 ${escHtml(v.phone)}</span>` : ""}
       </div>
-      <a class="place-osm" href="${v.osm_url}" target="_blank">Verificar en OpenStreetMap ↗</a>`;
+      <a class="place-osm" href="${escHtml(v.osm_url)}" target="_blank">Verificar en OpenStreetMap ↗</a>`;
     list.appendChild(card);
   });
   // Añadir markers al mapa una vez que tenemos los lugares
@@ -1124,11 +1160,11 @@ function renderVenues(venues, coords) {
 }
 
 /* Restaurantes */
-function renderRestaurants(restaurants, coords) {
+function renderRestaurants(restaurants, coords, unavailable) {
   const list = document.getElementById("restaurants-list");
   list.innerHTML = "";
   if (!restaurants || restaurants.length === 0) {
-    list.innerHTML = `<p class="no-results">No se encontraron restaurantes en OpenStreetMap. Se mantiene la estimación de coste por cubierto.</p>`;
+    list.innerHTML = unavailable ? SERVICE_DOWN_HTML : `<p class="no-results">No se encontraron restaurantes en OpenStreetMap. Se mantiene la estimación de coste por cubierto.</p>`;
   } else {
     restaurants.forEach(r => {
       const card = document.createElement("div");
@@ -1140,7 +1176,7 @@ function renderRestaurants(restaurants, coords) {
           <span>📍 ${escHtml(r.address || "—")}</span>
           ${r.phone ? `<span>📞 ${escHtml(r.phone)}</span>` : ""}
         </div>
-        <a class="place-osm" href="${r.osm_url}" target="_blank">Verificar en OpenStreetMap ↗</a>`;
+        <a class="place-osm" href="${escHtml(r.osm_url)}" target="_blank">Verificar en OpenStreetMap ↗</a>`;
       list.appendChild(card);
     });
   }
@@ -1204,14 +1240,21 @@ function renderInvitation(invitation) {
 /* Validación */
 function renderValidation(v) {
   if (!v || !v.status) return;
-  const isOk = v.status === "APROBADO";
-  const statusClass = isOk ? "vs-ok" : "vs-bad";
+  const hasIssues = v.issues.length > 0;
+  const statusClass = hasIssues ? "vs-bad" : "vs-pending";
 
   let issuesHtml = "";
   if (v.issues && v.issues.length > 0) {
     issuesHtml = `<p class="vs-title" style="margin-top:.75rem">Problemas detectados</p>
       <ul class="validation-list">
         ${v.issues.map(i => `<li>⚠ ${escHtml(i)}</li>`).join("")}
+      </ul>`;
+  }
+  let pendingHtml = "";
+  if (v.pending && v.pending.length > 0) {
+    pendingHtml = `<p class="vs-title" style="margin-top:.75rem">Pendiente de comprobar</p>
+      <ul class="validation-list">
+        ${v.pending.map(p => `<li>${escHtml(p)}</li>`).join("")}
       </ul>`;
   }
   let suggestHtml = "";
@@ -1225,10 +1268,11 @@ function renderValidation(v) {
   }
 
   document.getElementById("validation-content").innerHTML = `
-    <div class="validation-status ${statusClass}">${isOk ? "✓" : "⚠"} ${escHtml(v.status)}</div>
+    <div class="validation-status ${statusClass}">${hasIssues ? "⚠" : "○"} ${escHtml(v.status)}</div>
     <p style="font-size:.85rem;color:var(--ink-mid)">${escHtml(v.summary || "")}</p>
     ${issuesHtml}
-    ${suggestHtml}`;
+    ${suggestHtml}
+    ${pendingHtml}`;
 }
 
 /* Warnings */
@@ -1263,21 +1307,42 @@ function stopPulse() {
   if (p) p.style.animationPlayState = "paused";
 }
 
-function showGlobalError(msg) {
-  const timeline = document.getElementById("timeline");
-  timeline.insertAdjacentHTML("beforeend",
-    `<div class="tl-step agent-critic status-error" style="">
-       <div class="tl-icon" style="background:rgba(184,50,50,.25);color:#e07070">✕</div>
-       <div class="tl-body">
-         <div class="tl-agent" style="color:#e07070">Error</div>
-         <div class="tl-msg">${escHtml(msg)}</div>
-       </div>
-     </div>`);
+const FIELD_IDS = { brief: "brief", city: "city", date: "event-date" };
+
+/* Muestra el error junto al formulario y, si se conoce, señala el campo */
+function showGlobalError(msg, field) {
+  document.getElementById("error-box").textContent = msg;
+  // Los pasos que quedaron a medias ya no están en curso
+  document.querySelectorAll(".tl-step.status-running").forEach(el =>
+    el.classList.replace("status-running", "status-error"));
+  const input = document.getElementById(FIELD_IDS[field]);
+  if (input) {
+    input.setAttribute("aria-invalid", "true");
+    input.focus();
+  } else {
+    document.getElementById("error-box").scrollIntoView({ block: "center" });
+  }
+}
+
+function clearError() {
+  document.getElementById("error-box").textContent = "";
+  document.querySelectorAll("[aria-invalid]").forEach(el => el.removeAttribute("aria-invalid"));
+}
+
+async function showHttpError(response) {
+  if (response.status === 422) {
+    const body = await response.json().catch(() => ({}));
+    const field = body.detail?.[0]?.loc?.at(-1);
+    const names = { brief: "la descripción", city: "la zona", date: "la fecha" };
+    showGlobalError(`Revisa ${names[field] || "los datos"}: el valor no es válido o es demasiado largo.`, field);
+  } else {
+    showGlobalError(`El servidor ha devuelto un error (${response.status}). El detalle está en logs/app.log.`);
+  }
 }
 
 function fmtNum(n) {
   if (n == null) return "—";
-  return Number(n).toLocaleString("es-ES", { maximumFractionDigits: 0 });
+  return Number(n).toLocaleString("es-ES", { maximumFractionDigits: 0, useGrouping: "always" });
 }
 
 function escHtml(str) {
@@ -1310,12 +1375,8 @@ async function copyText(elementId, btn) {
    ============================================================ */
 checkOllama();
 
-// Set date input to ~3 months from today
-(function setDefaultDate() {
-  const d = new Date();
-  d.setMonth(d.getMonth() + 3);
-  const iso = d.toISOString().split("T")[0];
-  document.getElementById("event-date").value = iso;
+// Zona y fecha empiezan vacías: un valor por defecto pisaría lo escrito en el texto
+(function setMinDate() {
   document.getElementById("event-date").min = new Date().toISOString().split("T")[0];
 })();
 

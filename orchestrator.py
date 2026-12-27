@@ -9,31 +9,25 @@ Responsabilidades (las cuatro del patrón orquestador-especialistas):
   3. ESTADO COMPARTIDO: mantiene un EventState que los agentes enriquecen.
   4. LOG DE PASOS: genera eventos (async generator) para la UI en tiempo real.
 
-Al final del pipeline, el CriticAgent valida coherencia y marca si se
-necesita replanificación. El orquestador emite el plan completo como
-último evento con type='complete'.
+Al final del pipeline, el CriticAgent valida coherencia y separa los
+problemas detectados de lo que queda por comprobar. El orquestador emite el
+plan completo como último evento con type='complete'.
 """
 
 import json
 import logging
+import math
 import re
 from datetime import datetime
 from typing import Any, AsyncGenerator
 
 from agents import (
     AgendaAgent, CateringAgent, CostAgent, EventBrief, EventState,
-    GuestAgent, VenueAgent,
+    GuestAgent, UNKNOWN_DATE, VenueAgent, eur,
 )
 from services import geocoding, llm
 
 logger = logging.getLogger(__name__)
-
-DEFAULT_CITY = "Madrid"
-
-
-def _default_date() -> str:
-    year = datetime.now().year
-    return f"septiembre {year}"
 
 _SPANISH_MONTHS = (
     "enero", "febrero", "marzo", "abril", "mayo", "junio",
@@ -51,34 +45,42 @@ class CriticAgent:
       • Coherencia presupuestaria (guardarraíl duro)
       • Capacidad del local vs. número de invitados
       • Completitud del plan (todas las secciones generadas)
-    Produce un informe estructurado y una recomendación de si hace falta
-    replanificar. No llama a APIs externas — solo lógica sobre el estado.
+    Separa los problemas detectados de lo que no se ha podido comprobar: con datos
+    de OSM no se conocen disponibilidad ni precio, así que nunca «aprueba» un plan.
+    No llama a APIs externas — solo lógica sobre el estado.
     """
     name = "critic"
 
     async def run(self, state: EventState) -> EventState:
         issues: list[str] = []
         suggestions: list[str] = []
+        pending: list[str] = []
 
         # ── GUARDARRAÍL PRESUPUESTARIO ──────────────────────────────────────
         if not state.within_budget:
             overrun = state.total_cost - state.brief.budget
-            pct = overrun / state.brief.budget * 100
+            pct = f" ({overrun / state.brief.budget * 100:.0f} %)" if state.brief.budget else ""
             issues.append(
-                f"El coste estimado (€{state.total_cost:,.0f}) supera el presupuesto "
-                f"(€{state.brief.budget:,.0f}) en €{overrun:,.0f} ({pct:.1f}%)."
+                f"El coste estimado ({eur(state.total_cost)}) supera el presupuesto "
+                f"({eur(state.brief.budget)}) en {eur(overrun)}{pct}."
             )
-            # Sugerencias concretas de reducción de coste
-            if state.brief.guests > 30:
+            # Sugerencias con el ahorro calculado con el mismo modelo que CostAgent:
+            # local y catering son costes por persona, más la contingencia.
+            guests = state.brief.guests
+            if guests > 30:
+                fewer = int(guests * 0.8)
+                saving = state.total_cost * (guests - fewer) / guests
                 suggestions.append(
-                    f"Reducir la lista de invitados de {state.brief.guests} a "
-                    f"{int(state.brief.guests * 0.8)} personas ahorraría ~€"
-                    f"{(state.catering_cost * 0.2 + state.venue_cost * 0.1):,.0f}."
+                    f"Reducir la lista de {guests} a {fewer} invitados "
+                    f"ahorraría unos {eur(saving)}."
                 )
-            suggestions.append(
-                "Considera un estilo más económico (ej. 'casual') que reduce "
-                "el coste de catering por cubierto."
-            )
+            casual_cpp = CateringAgent.cost_per_person("casual")
+            cpp_saving = CateringAgent.cost_per_person(state.brief.style) - casual_cpp
+            if cpp_saving > 0:
+                saving = cpp_saving * guests * (1 + CostAgent.CONTINGENCY)
+                suggestions.append(
+                    f"Un catering de estilo casual ahorraría unos {eur(saving)}."
+                )
             suggestions.append(
                 "Busca locales municipales o espacios comunitarios que suelen "
                 "tener tarifas más reducidas."
@@ -86,23 +88,27 @@ class CriticAgent:
 
         # ── CAPACIDAD DEL LOCAL ─────────────────────────────────────────────
         for venue in state.venues[:1]:  # revisamos el local principal
-            cap_str = venue.get("capacity", "N/D")
-            if cap_str not in ("N/D", "", None):
-                try:
-                    capacity = int(cap_str)
-                    if capacity < state.brief.guests:
-                        issues.append(
-                            f"El local '{venue['name']}' tiene capacidad declarada "
-                            f"para {capacity} personas, pero hay {state.brief.guests} invitados."
-                        )
-                        suggestions.append(
-                            "Amplía el radio de búsqueda o busca un local con mayor aforo."
-                        )
-                except ValueError:
-                    pass
+            try:
+                capacity = int(venue.get("capacity"))
+            except (TypeError, ValueError):
+                pending.append(
+                    f"El aforo de «{venue['name']}»: OpenStreetMap no lo indica y "
+                    f"necesitas espacio para {state.brief.guests} personas."
+                )
+            else:
+                if capacity < state.brief.guests:
+                    issues.append(
+                        f"El local «{venue['name']}» tiene capacidad declarada "
+                        f"para {capacity} personas, pero hay {state.brief.guests} invitados."
+                    )
+                    suggestions.append("Busca un local con mayor aforo.")
+            pending.append(f"La disponibilidad y el precio real de «{venue['name']}».")
 
         # ── COMPLETITUD ─────────────────────────────────────────────────────
-        if not state.venues:
+        if state.venues_unavailable:
+            issues.append("No se han podido buscar locales: OpenStreetMap no responde.")
+            suggestions.append("Vuelve a generar el plan en unos minutos.")
+        elif not state.venues:
             issues.append("No se encontraron locales reales en OSM — el plan está incompleto.")
             suggestions.append(
                 "Prueba con otra zona cercana o amplía el radio en SEARCH_RADIUS_METERS."
@@ -113,29 +119,73 @@ class CriticAgent:
             issues.append("El texto de invitación no fue generado.")
 
         # ── VEREDICTO FINAL ─────────────────────────────────────────────────
-        status = "APROBADO" if not issues else "REQUIERE REVISIÓN"
-        replanning = not state.within_budget or len(issues) > 2
+        status = "REQUIERE REVISIÓN" if issues else "FALTA COMPROBAR"
+        if issues:
+            n = len(issues)
+            summary = "Se ha detectado 1 problema." if n == 1 else f"Se han detectado {n} problemas."
+        else:
+            summary = (
+                "El coste estimado entra en el presupuesto. "
+                "Confirma los puntos pendientes antes de reservar."
+            )
 
         state.validation = {
             "status": status,
             "issues": issues,
             "suggestions": suggestions,
-            "replanning_needed": replanning,
-            "summary": (
-                f"Plan {status}: {len(issues)} problema(s) detectado(s). "
-                "Se recomienda replanificar." if replanning else
-                f"Plan {status}: coherente y dentro del presupuesto."
-            ),
+            "pending": pending,
+            "summary": summary,
         }
 
-        logger.info("CriticAgent: %s — %d problemas, replanificar=%s",
-                    status, len(issues), replanning)
+        logger.info("CriticAgent: %s — %d problemas", status, len(issues))
         return state
 
 
 # ---------------------------------------------------------------------------
 # Parser de brief — LLM + regex + valores por defecto
 # ---------------------------------------------------------------------------
+
+def _to_number(value: Any) -> float | None:
+    """
+    Convierte a número un valor del LLM o del texto: 15000, "15.000 €", "1,5k",
+    "80 personas". Devuelve None si no hay un número utilizable.
+    """
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(value) and value >= 0 else None
+
+    m = re.search(r"(\d[\d.,]*)\s*(k\b|mil\b)?", str(value), re.IGNORECASE)
+    if not m:
+        return None
+    raw = m.group(1).rstrip(".,")
+    if re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+", raw):
+        raw = re.sub(r"[.,]", "", raw)  # 15.000 / 15,000 → miles
+    elif "," in raw and raw.rfind(",") > raw.rfind("."):
+        raw = raw.replace(".", "").replace(",", ".")  # 15.000,50
+    else:
+        raw = raw.replace(",", "")  # 15,000.50
+    try:
+        number = float(raw)
+    except ValueError:
+        return None
+    return number * 1000 if m.group(2) else number
+
+
+def _clean_llm_data(data: dict) -> dict:
+    """Descarta lo que el LLM devuelva con un tipo o contenido inservible."""
+    clean: dict[str, Any] = {}
+    for key in ("guests", "budget"):
+        number = _to_number(data.get(key))
+        if number and number >= 1:  # 0 suele significar «no lo sé»
+            clean[key] = number
+    for key in ("city", "date", "style"):
+        value = data.get(key)
+        # "<ciudad>" es la plantilla del prompt devuelta sin rellenar
+        if isinstance(value, str) and value.strip() and "<" not in value:
+            clean[key] = value.strip()
+    return clean
+
 
 async def _llm_parse(text: str) -> dict:
     """Extrae campos del brief usando el LLM. Devuelve {} si Ollama no responde."""
@@ -163,11 +213,35 @@ async def _llm_parse(text: str) -> dict:
                 if depth == 0:
                     candidate = response[start : i + 1]
                     try:
-                        return json.loads(candidate)
+                        return _clean_llm_data(json.loads(candidate))
                     except json.JSONDecodeError:
                         logger.warning("JSON del LLM inválido: %s", candidate[:200])
                     break
     return {}
+
+
+def _find_city(text: str) -> str:
+    """
+    Busca la zona en texto libre: "en Costa Brava", "por la zona de Cádiz"…
+    Solo acepta nombres con mayúscula para no confundir "en una finca" o
+    "en septiembre" con una ciudad; después busca ciudades conocidas sin importar
+    mayúsculas ni preposición. Devuelve "" si no hay ninguna: mejor preguntar
+    que planificar en el sitio equivocado.
+    """
+    # Palabras con mayúscula unidas por partículas: "Jerez de la Frontera"
+    word = r"[A-ZÁÉÍÓÚÜÑ][\w'’\-]*"
+    name = rf"{word}(?:\s+(?:(?:de|del|la|las|los|el|y)\s+)*{word})*"
+    pattern = rf"\b(?i:zona de|alrededor de|cerca de|en|por)\s+(?:(?:el|la|los|las)\s+)?({name})"
+    for m in re.finditer(pattern, text):
+        city = _clean_city(m.group(1))
+        if city.split()[0].lower() not in _SPANISH_MONTHS:
+            return city
+
+    for known in geocoding.known_cities():
+        m = re.search(rf"(?<!\w){re.escape(known)}(?!\w)", text, re.IGNORECASE)
+        if m:
+            return m.group(0)
+    return ""
 
 
 def _regex_parse(text: str) -> dict:
@@ -177,17 +251,9 @@ def _regex_parse(text: str) -> dict:
     """
     result: dict[str, Any] = {}
 
-    # Zona libre: "en Madrid", "en Costa Brava", "en Ribadesella",
-    # "por la zona de Cádiz", etc. Evita una whitelist que sesgue a Madrid.
-    city_pattern = (
-        r'\b(?:por la zona de|zona de|alrededor de|cerca de|en|por)\s+'
-        r'([A-Za-zÁÉÍÓÚÜÑáéíóúüñ][A-Za-zÁÉÍÓÚÜÑáéíóúüñ\s\.\'-]{1,60}?)'
-        r'(?=,|\.|;|\s+(?:en\s+)?(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|'
-        r'septiembre|octubre|noviembre|diciembre|con|para|presupuesto|estilo|de\s+\d{4})|$)'
-    )
-    m = re.search(city_pattern, text, re.IGNORECASE)
-    if m:
-        result["city"] = _clean_city(m.group(1))
+    city = _find_city(text)
+    if city:
+        result["city"] = city
 
     # Invitados: "80 personas", "para 80", "80 invitados", etc.
     m = re.search(r'(\d{1,4})\s*(?:personas?|invitados?|asistentes?|comensales?)', text, re.IGNORECASE)
@@ -200,23 +266,23 @@ def _regex_parse(text: str) -> dict:
         text, re.IGNORECASE
     )
     if m:
-        raw = m.group(1).replace(".", "").replace(",", ".")
-        budget = float(raw)
-        if "k" in m.group(0).lower():
-            budget *= 1000
-        result["budget"] = budget
+        budget = _to_number(m.group(0))
+        if budget is not None:
+            result["budget"] = budget
 
-    # Fecha: mes en español (con año opcional)
+    # Fecha: mes en español (con día y año opcionales)
     m = re.search(
-        r'(enero|febrero|marzo|abril|mayo|junio|julio|agosto|'
-        r'septiembre|octubre|noviembre|diciembre)'
+        r'\b(?:(\d{1,2})\s+(?:de\s+)?)?(enero|febrero|marzo|abril|mayo|junio|julio|agosto|'
+        r'septiembre|octubre|noviembre|diciembre)\b'
         r'(?:\s+(?:de\s+)?(\d{4}))?',
         text, re.IGNORECASE,
     )
     if m:
-        month = m.group(1).capitalize()
-        year = m.group(2) or str(datetime.now().year)
-        result["date"] = f"{month} {year}"
+        day, month, year = m.group(1), m.group(2).lower(), m.group(3)
+        if not year:  # sin año: la próxima vez que llegue ese mes
+            now = datetime.now()
+            year = now.year + (_SPANISH_MONTHS.index(month) + 1 < now.month)
+        result["date"] = f"{day} {month} {year}" if day else f"{month} {year}"
 
     # Estilo: búsqueda de palabras clave de estilo
     for style in ["rústico", "rustico", "elegante", "formal", "moderno", "casual",
@@ -237,7 +303,7 @@ def _clean_city(value: str) -> str:
 def _format_date(value: str) -> str:
     raw = value.strip()
     if not raw:
-        return _default_date()
+        return UNKNOWN_DATE
 
     # HTML date input: 2025-09-20 → 20 septiembre 2025
     m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", raw)
@@ -257,7 +323,9 @@ async def parse_brief(
 ) -> EventBrief:
     """
     Convierte texto libre en EventBrief estructurado.
-    Prioridad: LLM → rellena huecos con regex → defaults para lo que falte.
+    Prioridad: formulario → LLM → regex → defaults para lo que falte.
+    La ciudad no tiene default: si no se identifica, queda vacía y el
+    orquestador la pide.
     Marca llm_used=True/False para que la UI lo muestre en la ficha.
     """
     brief = EventBrief(raw_text=raw_text)
@@ -268,16 +336,13 @@ async def parse_brief(
     regex_data = _regex_parse(raw_text)
 
     # Merge: LLM tiene prioridad, regex rellena lo que LLM no extrajo
-    merged = {**regex_data, **{k: v for k, v in llm_data.items() if v not in (None, "", 0)}}
+    merged = {**regex_data, **llm_data}
 
-    city = city_override or merged.get("city") or DEFAULT_CITY
-    date = date_override or merged.get("date") or _default_date()
-
-    brief.city = _clean_city(str(city)) or DEFAULT_CITY
-    brief.guests = max(1, int(float(merged.get("guests", 50))))
-    brief.budget = max(0.0, float(merged.get("budget", 10_000.0)))
-    brief.date = _format_date(str(date))
-    brief.style = str(merged.get("style", "moderno"))
+    brief.city = _clean_city(city_override or merged.get("city") or "")
+    brief.guests = max(1, int(merged.get("guests", 50)))
+    brief.budget = merged.get("budget", 10_000.0)
+    brief.date = _format_date(date_override or merged.get("date") or "")
+    brief.style = merged.get("style", "moderno")
 
     logger.info(
         "parse_brief: city=%s guests=%d budget=%.0f date=%s style=%s llm=%s",
@@ -324,8 +389,10 @@ def _full_state(state: EventState) -> dict:
         "brief": _brief_dict(state.brief),
         "coords": {"lat": state.lat, "lon": state.lon},
         "venues": state.venues,
+        "venues_unavailable": state.venues_unavailable,
         "venue_cost": state.venue_cost,
         "restaurants": state.restaurants,
+        "restaurants_unavailable": state.restaurants_unavailable,
         "catering_cost": state.catering_cost,
         "total_cost": state.total_cost,
         "budget": state.brief.budget,
@@ -346,6 +413,11 @@ def _step(agent: str, status: str, data: dict, message: str) -> dict:
         "data": data,
         "message": message,
     }
+
+
+def _error(message: str, field: str | None = None) -> dict:
+    """Error que detiene el plan. `field` indica qué campo debe corregir el usuario."""
+    return {"type": "error", "message": message, "field": field}
 
 
 # ---------------------------------------------------------------------------
@@ -395,15 +467,26 @@ class Orchestrator:
         yield _step("parser", "running", {}, "Analizando brief (LLM + regex)…")
         brief = await parse_brief(raw_text, city_override=city, date_override=date)
         parser_msg = (
-            f"Brief: {brief.city} · {brief.guests} inv. · "
-            f"€{brief.budget:,.0f} · {brief.date} · estilo {brief.style}"
+            f"Brief: {brief.city or 'zona sin identificar'} · {brief.guests} inv. · "
+            f"{eur(brief.budget)} · {brief.date} · estilo {brief.style}"
             + (" · [LLM ✓]" if brief.llm_used else " · [regex fallback]")
         )
         yield _step("parser", "done", _brief_dict(brief), parser_msg)
 
+        if not brief.city:
+            yield _error(
+                "No se ha podido identificar la zona del evento. "
+                "Escríbela en el campo Zona.", field="city",
+            )
+            return
+
         # ── 2. Geocodificación ───────────────────────────────────────────────
         yield _step("geocoder", "running", {}, f"Geocodificando '{brief.city}'…")
-        lat, lon = await geocoding.geocode_city(brief.city)
+        try:
+            lat, lon = await geocoding.geocode_city(brief.city)
+        except geocoding.GeocodingError as exc:
+            yield _error(str(exc), field="city")
+            return
         state = EventState(brief=brief, lat=lat, lon=lon)
         yield _step(
             "geocoder", "done",
@@ -421,7 +504,9 @@ class Orchestrator:
                             f"Agente '{agent.name}' completado")
             except Exception as exc:
                 logger.exception("Error en agente '%s'", agent.name)
-                yield _step(agent.name, "error", {}, f"Error inesperado: {exc}")
+                yield _step(agent.name, "error", {},
+                            "Este paso ha fallado; el resto del plan continúa. "
+                            f"Detalle: {type(exc).__name__} (ver logs/app.log)")
                 # Continuamos con el siguiente agente — degradación parcial
 
         # ── 4. Agente Crítico ────────────────────────────────────────────────
@@ -434,4 +519,5 @@ class Orchestrator:
         )
 
         # ── 5. Plan completo ─────────────────────────────────────────────────
+        yield _step("orchestrator", "done", {}, "Plan preparado")
         yield {"type": "complete", "data": _full_state(state)}

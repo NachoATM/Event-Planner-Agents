@@ -4,11 +4,12 @@ Places Service — busca locales y restaurantes reales usando la Overpass API
 
 GUARDARRAÍL CLAVE: este módulo NUNCA inventa ni alucina lugares.
 Solo devuelve elementos que Overpass ha confirmado que existen en OSM,
-cada uno con su URL de fuente verificable. Si Overpass no devuelve nada,
-la lista estará vacía y los agentes informarán al usuario en lugar de
-inventar datos.
+cada uno con su URL de fuente verificable. Una lista vacía significa que OSM no
+tiene resultados; si el servicio falla se lanza PlacesUnavailable. Son casos
+distintos y el usuario debe poder diferenciarlos.
 """
 
+import asyncio
 import logging
 import os
 import time
@@ -28,6 +29,12 @@ _QUERY_TIMEOUT = 25
 _PLACES_CACHE: dict[str, tuple[list, float]] = {}
 _PLACES_CACHE_TTL = 1800  # 30 minutes
 _OVERPASS_MAX_RETRIES = 2
+_RETRY_DELAY = 1.5  # segundos entre intentos
+
+
+class PlacesUnavailable(Exception):
+    """Overpass no respondió correctamente (no equivale a «sin resultados»)."""
+
 
 # Tags OSM considerados espacios válidos para eventos
 _VENUE_TAGS = [
@@ -60,8 +67,9 @@ def _coords(element: dict, fallback_lat: float, fallback_lon: float) -> tuple[fl
 
 
 async def _run_query(query: str) -> list[dict]:
-    """Ejecuta una query Overpass QL y devuelve los elementos; [] en caso de error.
-    Reintenta hasta _OVERPASS_MAX_RETRIES veces ante fallos transitorios.
+    """Ejecuta una query Overpass QL y devuelve los elementos.
+    Reintenta ante fallos transitorios (red, 429 y 5xx) y lanza PlacesUnavailable
+    si no hay respuesta válida.
     """
     req_headers = {
         "Accept": "application/json, */*",
@@ -77,12 +85,22 @@ async def _run_query(query: str) -> list[dict]:
                     headers=req_headers,
                 )
                 resp.raise_for_status()
-                return resp.json().get("elements", [])
+                data = resp.json()
+                # Overpass responde 200 aunque la query falle a mitad: lo indica en "remark"
+                if "error" in data.get("remark", "").lower():
+                    raise ValueError(data["remark"])
+                return data.get("elements", [])
         except Exception as exc:
             last_exc = exc
             logger.warning("Overpass intento %d/%d fallido: %s", attempt, _OVERPASS_MAX_RETRIES, exc)
-    logger.error("Overpass no disponible tras %d intentos: %s", _OVERPASS_MAX_RETRIES, last_exc)
-    return []
+            if isinstance(exc, httpx.HTTPStatusError):
+                status = exc.response.status_code
+                if status != 429 and status < 500:
+                    break  # Error permanente: repetir la misma query no ayuda
+            if attempt < _OVERPASS_MAX_RETRIES:
+                await asyncio.sleep(_RETRY_DELAY)
+    logger.error("Overpass no disponible: %s", last_exc)
+    raise PlacesUnavailable(str(last_exc)) from last_exc
 
 
 async def search_event_venues(lat: float, lon: float, limit: int = 5) -> list[dict[str, Any]]:

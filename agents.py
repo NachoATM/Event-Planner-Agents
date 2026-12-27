@@ -22,6 +22,13 @@ from services import llm, places
 
 logger = logging.getLogger(__name__)
 
+UNKNOWN_DATE = "fecha por determinar"
+
+
+def eur(amount: float) -> str:
+    """Importe con separador de miles español: 1540 → '€1.540'."""
+    return "€" + f"{amount:,.0f}".replace(",", ".")
+
 
 # ---------------------------------------------------------------------------
 # Modelos de datos compartidos
@@ -30,10 +37,10 @@ logger = logging.getLogger(__name__)
 @dataclass
 class EventBrief:
     """Ficha estructurada extraída del texto libre del usuario."""
-    city: str = "Madrid"
+    city: str = ""
     guests: int = 50
     budget: float = 10_000.0
-    date: str = "septiembre 2025"
+    date: str = UNKNOWN_DATE
     style: str = "moderno"
     raw_text: str = ""
     llm_used: bool = False  # True si el parser usó LLM, False si usó regex
@@ -51,10 +58,12 @@ class EventState:
 
     # Sección VenueAgent
     venues: list[dict] = field(default_factory=list)
+    venues_unavailable: bool = False  # True si falló el servicio, no si hay 0 resultados
     venue_cost: float = 0.0
 
     # Sección CateringAgent
     restaurants: list[dict] = field(default_factory=list)
+    restaurants_unavailable: bool = False
     catering_cost: float = 0.0
 
     # Sección CostAgent
@@ -114,13 +123,22 @@ class VenueAgent(BaseAgent):
     _COST_PER_PERSON = 35.0
 
     async def run(self, state: EventState) -> EventState:
-        venues = await places.search_event_venues(state.lat, state.lon)
-        state.venues = venues
+        try:
+            state.venues = await places.search_event_venues(state.lat, state.lon)
+        except places.PlacesUnavailable:
+            state.venues_unavailable = True
+        venues = state.venues
 
         # Coste estimado (heurístico declarado como tal, no inventado)
         state.venue_cost = round(self._COST_PER_PERSON * state.brief.guests, 2)
 
-        if not venues:
+        if state.venues_unavailable:
+            state.warnings.append(
+                "El servicio de OpenStreetMap no responde, así que no se han podido "
+                "buscar locales. Inténtalo de nuevo en unos minutos. "
+                "El coste del local es una estimación."
+            )
+        elif not venues:
             # GUARDARRAÍL: aviso explícito, no datos inventados
             state.warnings.append(
                 "No se encontraron locales para eventos en OSM en esta ciudad. "
@@ -172,15 +190,27 @@ class CateringAgent(BaseAgent):
         nfkd = unicodedata.normalize("NFKD", style)
         return "".join(c for c in nfkd if not unicodedata.combining(c)).lower()
 
-    async def run(self, state: EventState) -> EventState:
-        restaurants = await places.search_restaurants(state.lat, state.lon)
-        state.restaurants = restaurants
+    @classmethod
+    def cost_per_person(cls, style: str) -> float:
+        return cls._CPP_BY_STYLE.get(cls._normalize_style(style), cls._DEFAULT_CPP)
 
-        style_key = self._normalize_style(state.brief.style)
-        cpp = self._CPP_BY_STYLE.get(style_key, self._DEFAULT_CPP)
+    async def run(self, state: EventState) -> EventState:
+        try:
+            state.restaurants = await places.search_restaurants(state.lat, state.lon)
+        except places.PlacesUnavailable:
+            state.restaurants_unavailable = True
+        restaurants = state.restaurants
+
+        cpp = self.cost_per_person(state.brief.style)
         state.catering_cost = round(cpp * state.brief.guests, 2)
 
-        if not restaurants:
+        if state.restaurants_unavailable:
+            state.warnings.append(
+                "El servicio de OpenStreetMap no responde, así que no se han podido "
+                "buscar restaurantes. Inténtalo de nuevo en unos minutos. "
+                "El coste del catering es una estimación por estilo."
+            )
+        elif not restaurants:
             state.warnings.append(
                 "No se encontraron restaurantes/caterers en OSM. "
                 "La estimación de coste de catering se basa en heurísticos por estilo."
@@ -203,30 +233,19 @@ class CostAgent(BaseAgent):
     Herramienta: aritmética. Este agente NO llama al LLM ni a APIs externas.
 
     # GUARDARRAÍL PRESUPUESTARIO: si el total supera el presupuesto, se marca
-    within_budget=False. El CriticAgent usará este flag para recomendar ajustes.
+    within_budget=False. El CriticAgent usa este flag para avisar y proponer ajustes.
     Un margen de contingencia del 10 % se añade siempre para imprevistos.
     """
     name = "cost"
     description = "Calcula costes totales y verifica el presupuesto"
 
-    _CONTINGENCY = 0.10  # 10 % de margen para imprevistos
+    CONTINGENCY = 0.10  # 10 % de margen para imprevistos
 
     async def run(self, state: EventState) -> EventState:
         subtotal = state.venue_cost + state.catering_cost
-        contingency = round(subtotal * self._CONTINGENCY, 2)
+        contingency = round(subtotal * self.CONTINGENCY, 2)
         state.total_cost = round(subtotal + contingency, 2)
         state.within_budget = state.total_cost <= state.brief.budget
-
-        if not state.within_budget:
-            overrun = round(state.total_cost - state.brief.budget, 2)
-            pct = overrun / state.brief.budget * 100
-            # GUARDARRAÍL: advertencia explícita con cifras reales
-            state.warnings.append(
-                f"GUARDARRAÍL PRESUPUESTARIO — Coste estimado €{state.total_cost:,.0f} "
-                f"supera el presupuesto €{state.brief.budget:,.0f} "
-                f"en €{overrun:,.0f} ({pct:.1f}%). "
-                "El Agente Crítico propondrá ajustes."
-            )
 
         logger.info(
             "CostAgent: local=€%.0f catering=€%.0f contingencia=€%.0f "
@@ -259,7 +278,7 @@ class AgendaAgent(BaseAgent):
         prompt = (
             f"Eres un coordinador de eventos experto. "
             f"Genera un programa detallado (run-of-show) para un evento de estilo '{b.style}' "
-            f"con {b.guests} invitados, celebrado en {venue_name}, {b.city}, el {b.date}. "
+            f"con {b.guests} invitados, celebrado en {venue_name}, {b.city}. Fecha: {b.date}. "
             f"Incluye horarios concretos, nombre de cada actividad y quién es responsable. "
             f"Formato: lista cronológica con 'HH:MM — Actividad (responsable)'. "
             f"Idioma español. Máximo 400 palabras."
@@ -319,7 +338,7 @@ class GuestAgent(BaseAgent):
 
         prompt = (
             f"Redacta una invitación elegante y cálida para un evento de estilo '{b.style}' "
-            f"que tendrá lugar en {venue_name}, {b.city}, el {b.date}. "
+            f"que tendrá lugar en {venue_name}, {b.city}. Fecha: {b.date}. "
             f"Dirigida a {b.guests} invitados. El tono debe ser acorde al estilo '{b.style}'. "
             f"Incluye: apertura emotiva, detalles del evento (fecha, lugar, hora aproximada), "
             f"instrucciones de RSVP y cierre memorable. "
@@ -346,7 +365,7 @@ Querido/a invitado/a,
 Nos complace enormemente convocaros a un {b.style} e inolvidable evento
 que celebraremos en {venue_name}, {b.city}.
 
-Será el {b.date} cuando, rodeados de quienes más queremos, compartamos
+Rodeados de quienes más queremos, compartiremos
 una jornada diseñada con todo el cariño del mundo. Cada detalle ha sido
 pensado para que viváis una experiencia única e irrepetible.
 

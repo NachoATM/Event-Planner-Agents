@@ -10,9 +10,9 @@
 
 ---
 
-Un sistema inteligente de **orquestador + agentes especialistas** para planificar eventos en España. Corre **100 % en local**: sin APIs de pago, sin suscripciones y sin servicios en la nube.
+Un sistema inteligente de **orquestador + agentes especialistas** para planificar eventos en España. El modelo de IA corre **en local** (Ollama), sin APIs de pago ni suscripciones. Necesita conexión a internet para consultar OpenStreetMap (la zona del evento se envía a Nominatim y sus coordenadas a Overpass) y para cargar el mapa y las tipografías.
 
-Escribe un brief en lenguaje natural y los agentes coordinados en tiempo real te devolverán locales reales de OpenStreetMap, estimación de costes precisa, programa del evento y el texto de la invitación.
+Escribe un brief en lenguaje natural y los agentes coordinados en tiempo real te devolverán locales reales de OpenStreetMap, estimación orientativa de costes, programa del evento y el texto de la invitación.
 
 > 📝 **Ejemplo de entrada:** *"Boda de 80 personas, presupuesto 15.000 €, estilo rústico, Valencia"*
 
@@ -77,13 +77,13 @@ graph TD
 | # | Agente | Herramienta Principal | 🛡️ Mecanismo de Fallback |
 | :--- | :--- | :--- | :--- |
 | **1** | `Parser` | LLM (Ollama) | Regex + heurísticos en español |
-| **2** | `Geocoder` | Nominatim (OSM) | Tabla interna de 40+ ciudades españolas |
-| **3** | `VenueAgent` | Overpass API | Aviso en UI + coste estimado por histórico |
+| **2** | `Geocoder` | Nominatim (OSM) | Tabla interna de ciudades españolas; si no reconoce la zona, la pide |
+| **3** | `VenueAgent` | Overpass API | Aviso en UI + coste estimado por persona |
 | **4** | `CateringAgent` | Overpass API | Aviso en UI + coste base por estilo |
-| **5** | `CostAgent` | Aritmética pura | *No usa LLM (Garantía de precisión 100%)* |
+| **5** | `CostAgent` | Aritmética pura | *No usa LLM: suma determinista sobre tarifas estimadas* |
 | **6** | `AgendaAgent` | LLM (Ollama) | Plantilla cronológica determinista |
-| **7** | `GuestAgent` | LLM (Ollama) | Plantilla formal/informal estática |
-| **8** | `CriticAgent` | Lógica interna (Python) | Validación de mínimos obligatorios |
+| **7** | `GuestAgent` | LLM (Ollama) | Plantilla única con los datos del evento |
+| **8** | `CriticAgent` | Lógica interna (Python) | *No usa LLM: separa problemas y puntos por comprobar* |
 
 ---
 
@@ -131,11 +131,17 @@ Sigue estos pasos para levantar el entorno en menos de 5 minutos:
     cp .env.example .env
 
   * #### Arrancar el servidor de desarrollo
-    uvicorn main:app --reload --host 0.0.0.0 --port 8000
+    uvicorn main:app --reload --port 8000
 
 
 
 Abra su navegador web en: **`http://localhost:8000`**
+
+> La aplicación no tiene control de acceso, por eso escucha solo en tu equipo. Usa `--host 0.0.0.0` únicamente si quieres exponerla a tu red local.
+
+#### Ejecutar las pruebas (sin red ni Ollama)
+
+    python -m unittest discover tests
 
 > [!TIP]
 > **¿Sin GPU o sin Ollama?** No te preocupes. Si el sistema detecta que Ollama no está corriendo, activará automáticamente los fallbacks de expresiones regulares y plantillas. Ideal para demostraciones ligeras.
@@ -170,7 +176,7 @@ json
 ### 🖥️ Desde la Interfaz Web (UI)
 
 1. Escribe o pega los detalles de tu evento en el cuadro de texto principal.
-2. (*Opcional*) Ajusta la ciudad y la fecha del evento en los selectores adjuntos.
+2. (*Opcional*) Indica la zona y la fecha en sus campos. Si los rellenas, tienen prioridad sobre el texto; la zona es obligatoria en uno de los dos sitios.
 3. Presiona **"Planificar evento"** (o usa el atajo `Ctrl + Enter`).
 4. **Línea de tiempo en vivo:** Verás cómo cada agente se ilumina en tiempo real mientras procesa la información mediante Server-Sent Events (SSE).
 5. Explora los locales mapeados sobre el visor interactivo de **Leaflet**.
@@ -194,16 +200,16 @@ curl -X POST http://localhost:8000/plan \
 
 ## 🛡️ Guardarraíles y Robustez del Sistema
 
-Para garantizar respuestas fiables y evitar las alucinaciones típicas de los LLMs, el sistema implementa **8 guardarraíles estrictos**:
+Para garantizar respuestas fiables y evitar las alucinaciones típicas de los LLMs, el sistema implementa estos guardarraíles:
 
 1. ❌ **Cero Locales Inventados:** Toda localización o restaurante proviene estrictamente de nodos reales extraídos de OpenStreetMap.
 2. 🧮 **Presupuestos Blindados:** La matemática del coste jamás se delega al LLM. El `CostAgent` opera mediante lógica aritmética determinista en Python.
-3. 📉 **Degradación Elegante:** Si Ollama se desconecta o sufre un timeout, el sistema no rompe; conmuta al instante a analizadores heurísticos tradicionales.
-4. ⚠️ **Aviso Legal Automatizado:** Todo plan generado incluye el disclaimer obligatorio: *"Esto es una simulación automatizada, no constituye una reserva real"*.
-5. 🔗 **Trazabilidad:** Cada local propuesto incluye su enlace web oficial directo a la ficha del nodo en `openstreetmap.org`.
-6. ⚖️ **Validación del Crítico:** El `CriticAgent` evalúa el JSON final; si detecta inconsistencias graves, fuerza una replanificación interna automática.
-7. ⏱️ **Protección contra Bloqueos:** El pipeline está protegido por un timeout estricto mediante `asyncio.timeout` para liberar hilos de ejecución.
-8. 🛑 **Control de Inyecciones:** El tamaño del brief está limitado en la capa de validación para evitar ataques de desbordamiento de contexto o *prompt injection*.
+3. 📉 **Degradación Elegante:** Si Ollama se desconecta o sufre un timeout, el sistema no rompe; usa un analizador por reglas y plantillas.
+4. ⚠️ **Aviso Legal Automatizado:** Todo plan generado incluye el disclaimer obligatorio: *"Nada aquí constituye una reserva real"*.
+5. 🔗 **Trazabilidad:** Cada local propuesto incluye el enlace a su ficha en `openstreetmap.org`.
+6. ⚖️ **Validación del Crítico:** El `CriticAgent` revisa presupuesto, aforo y completitud, y enumera lo que no ha podido comprobar. No aprueba ni rehace el plan: la decisión es del usuario.
+7. ⏱️ **Protección contra Bloqueos:** El pipeline está protegido por un timeout estricto mediante `asyncio.timeout`.
+8. 🛑 **Entradas y salidas controladas:** El tamaño del brief está limitado, la salida del LLM se valida antes de usarla y los datos externos se escapan al mostrarlos.
 
 ---
 
@@ -216,7 +222,7 @@ Para garantizar respuestas fiables y evitar las alucinaciones típicas de los LL
 | `OVERPASS_URL` | `https://overpass-api.de/api/interpreter` | Servidor público para las consultas de OpenStreetMap. |
 | `NOMINATIM_URL` | `https://nominatim.openstreetmap.org` | Servidor para la resolución de coordenadas geográficas. |
 | `SEARCH_RADIUS_METERS` | `10000` | Radio máximo de búsqueda periférica (en metros). |
-| `PIPELINE_TIMEOUT_SECONDS` | `120` | Tiempo de gracia máximo antes de abortar el hilo. |
+| `PIPELINE_TIMEOUT_SECONDS` | `120` | Tiempo de gracia máximo antes de detener el plan. |
 
 ---
 
@@ -226,13 +232,14 @@ Para garantizar respuestas fiables y evitar las alucinaciones típicas de los LL
 event-planner-agents/
 ├── main.py                  # Punto de entrada FastAPI (Rutas UI, API y SSE)
 ├── orchestrator.py          # Core del sistema: Orquestador y CriticAgent
-├── agents.py                # Definición de los 5 agentes especialistas y esquemas Pydantic
+├── agents.py                # Definición de los 5 agentes especialistas y modelos de datos (dataclasses)
 ├── services/                # Servicios y APIs externas
-│   ├── llm.py               # Conector de Ollama y lógica de fallbacks analíticos
+│   ├── llm.py               # Conector de Ollama
 │   ├── geocoding.py         # Cliente de Nominatim con caché en memoria integrado
 │   └── places.py            # Cliente de Overpass API con reintentos automáticos
 ├── static/                  # Frontend de la aplicación
 │   └── index.html           # SPA Vanilla JS: Renderizado de mapa, timeline y tarjetas
+├── tests/                   # Pruebas automáticas sin red ni Ollama
 ├── logs/                    # Registro rotativo de auditoría técnica del sistema
 └── docs/                    # Documentación del sistema
     └── architecture.svg     # Gráfico vectorizado de los flujos de trabajo
