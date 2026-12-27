@@ -15,6 +15,7 @@ Guardarraíles (busca "# GUARDARRAÍL" en el código para localizarlos):
 """
 
 import logging
+import re
 import unicodedata
 from dataclasses import dataclass, field
 
@@ -44,6 +45,7 @@ class EventBrief:
     style: str = "moderno"
     raw_text: str = ""
     llm_used: bool = False  # True si el parser usó LLM, False si usó regex
+    assumed: list[str] = field(default_factory=list)  # campos que el texto no indicaba
 
 
 @dataclass
@@ -72,9 +74,11 @@ class EventState:
 
     # Sección AgendaAgent
     agenda: str = ""
+    agenda_source: str = ""  # "llm" | "template"
 
     # Sección GuestAgent
     invitation: str = ""
+    invitation_source: str = ""  # "llm" | "template"
 
     # Sección CriticAgent (rellenada por el orquestador)
     validation: dict = field(default_factory=dict)
@@ -102,6 +106,16 @@ class BaseAgent:
     async def run(self, state: EventState) -> EventState:
         raise NotImplementedError
 
+    def fallback(self, state: EventState) -> None:
+        """Completa la sección del agente sin servicios externos.
+        El orquestador la usa cuando run() falla o agota su tiempo."""
+
+
+def _plain_text(text: str) -> str:
+    """Quita el Markdown que añaden los LLMs: la UI y el portapapeles usan texto plano."""
+    text = re.sub(r"^#+\s*", "", text, flags=re.MULTILINE)
+    return text.replace("**", "").replace("__", "")
+
 
 # ---------------------------------------------------------------------------
 # VenueAgent — herramienta: Overpass API (locales de eventos)
@@ -123,22 +137,15 @@ class VenueAgent(BaseAgent):
     _COST_PER_PERSON = 35.0
 
     async def run(self, state: EventState) -> EventState:
+        # Coste estimado (heurístico declarado como tal, no inventado)
+        state.venue_cost = round(self._COST_PER_PERSON * state.brief.guests, 2)
         try:
             state.venues = await places.search_event_venues(state.lat, state.lon)
         except places.PlacesUnavailable:
-            state.venues_unavailable = True
-        venues = state.venues
+            self.fallback(state)
+            return state
 
-        # Coste estimado (heurístico declarado como tal, no inventado)
-        state.venue_cost = round(self._COST_PER_PERSON * state.brief.guests, 2)
-
-        if state.venues_unavailable:
-            state.warnings.append(
-                "El servicio de OpenStreetMap no responde, así que no se han podido "
-                "buscar locales. Inténtalo de nuevo en unos minutos. "
-                "El coste del local es una estimación."
-            )
-        elif not venues:
+        if not state.venues:
             # GUARDARRAÍL: aviso explícito, no datos inventados
             state.warnings.append(
                 "No se encontraron locales para eventos en OSM en esta ciudad. "
@@ -147,8 +154,18 @@ class VenueAgent(BaseAgent):
             )
             logger.warning("VenueAgent: sin resultados OSM para (%.4f, %.4f)", state.lat, state.lon)
 
-        logger.info("VenueAgent: %d locales, coste estimado €%.0f", len(venues), state.venue_cost)
+        logger.info("VenueAgent: %d locales, coste estimado €%.0f",
+                    len(state.venues), state.venue_cost)
         return state
+
+    def fallback(self, state: EventState) -> None:
+        state.venue_cost = round(self._COST_PER_PERSON * state.brief.guests, 2)
+        state.venues_unavailable = True
+        state.warnings.append(
+            "El servicio de OpenStreetMap no responde, así que no se han podido "
+            "buscar locales. Inténtalo de nuevo en unos minutos. "
+            "El coste del local es una estimación."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -195,22 +212,15 @@ class CateringAgent(BaseAgent):
         return cls._CPP_BY_STYLE.get(cls._normalize_style(style), cls._DEFAULT_CPP)
 
     async def run(self, state: EventState) -> EventState:
+        cpp = self.cost_per_person(state.brief.style)
+        state.catering_cost = round(cpp * state.brief.guests, 2)
         try:
             state.restaurants = await places.search_restaurants(state.lat, state.lon)
         except places.PlacesUnavailable:
-            state.restaurants_unavailable = True
-        restaurants = state.restaurants
+            self.fallback(state)
+            return state
 
-        cpp = self.cost_per_person(state.brief.style)
-        state.catering_cost = round(cpp * state.brief.guests, 2)
-
-        if state.restaurants_unavailable:
-            state.warnings.append(
-                "El servicio de OpenStreetMap no responde, así que no se han podido "
-                "buscar restaurantes. Inténtalo de nuevo en unos minutos. "
-                "El coste del catering es una estimación por estilo."
-            )
-        elif not restaurants:
+        if not state.restaurants:
             state.warnings.append(
                 "No se encontraron restaurantes/caterers en OSM. "
                 "La estimación de coste de catering se basa en heurísticos por estilo."
@@ -218,9 +228,19 @@ class CateringAgent(BaseAgent):
 
         logger.info(
             "CateringAgent: %d restaurantes, €%.0f/cub × %d = €%.0f",
-            len(restaurants), cpp, state.brief.guests, state.catering_cost,
+            len(state.restaurants), cpp, state.brief.guests, state.catering_cost,
         )
         return state
+
+    def fallback(self, state: EventState) -> None:
+        cpp = self.cost_per_person(state.brief.style)
+        state.catering_cost = round(cpp * state.brief.guests, 2)
+        state.restaurants_unavailable = True
+        state.warnings.append(
+            "El servicio de OpenStreetMap no responde, así que no se han podido "
+            "buscar restaurantes. Inténtalo de nuevo en unos minutos. "
+            "El coste del catering es una estimación por estilo."
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -273,7 +293,7 @@ class AgendaAgent(BaseAgent):
 
     async def run(self, state: EventState) -> EventState:
         b = state.brief
-        venue_name = state.venues[0]["name"] if state.venues else "el espacio seleccionado"
+        venue_name = self._venue_name(state)
 
         prompt = (
             f"Eres un coordinador de eventos experto. "
@@ -281,21 +301,27 @@ class AgendaAgent(BaseAgent):
             f"con {b.guests} invitados, celebrado en {venue_name}, {b.city}. Fecha: {b.date}. "
             f"Incluye horarios concretos, nombre de cada actividad y quién es responsable. "
             f"Formato: lista cronológica con 'HH:MM — Actividad (responsable)'. "
-            f"Idioma español. Máximo 400 palabras."
+            f"Idioma español. Texto plano, sin Markdown. Máximo 400 palabras."
         )
         system = "Eres un experto en planificación y coordinación de eventos sociales y corporativos."
 
         llm_response = await llm.generate(prompt, system=system)
 
         if llm_response:
-            state.agenda = llm_response
-            logger.info("AgendaAgent: agenda LLM (%d chars)", len(state.agenda))
+            state.agenda = _plain_text(llm_response)
+            state.agenda_source = "llm"
         else:
-            # Fallback por plantilla — resultado determinista y coherente
-            state.agenda = self._template_agenda(b, venue_name)
-            logger.info("AgendaAgent: agenda por plantilla (Ollama no disponible)")
-
+            self.fallback(state)
+        logger.info("AgendaAgent: origen=%s (%d chars)", state.agenda_source, len(state.agenda))
         return state
+
+    def fallback(self, state: EventState) -> None:
+        state.agenda = self._template_agenda(state.brief, self._venue_name(state))
+        state.agenda_source = "template"
+
+    @staticmethod
+    def _venue_name(state: EventState) -> str:
+        return state.venues[0]["name"] if state.venues else "el espacio seleccionado"
 
     def _template_agenda(self, b: EventBrief, venue_name: str) -> str:
         style_adj = {"rústico": "campestre", "elegante": "de gala", "moderno": "contemporáneo"}.get(
@@ -315,9 +341,7 @@ class AgendaAgent(BaseAgent):
 17:30 — Actividades de entretenimiento para los invitados (animación)
 19:00 — Brindis oficial y palabras de cierre (anfitriones)
 19:30 — Fotografía grupal y despedida (fotógrafo/a)
-20:00 — Fin del evento · Inicio de desmontaje (equipo de producción)
-
-(*Programa generado mediante plantilla — Ollama no disponible en este momento)"""
+20:00 — Fin del evento · Inicio de desmontaje (equipo de producción)"""
 
 
 # ---------------------------------------------------------------------------
@@ -334,7 +358,7 @@ class GuestAgent(BaseAgent):
 
     async def run(self, state: EventState) -> EventState:
         b = state.brief
-        venue_name = state.venues[0]["name"] if state.venues else "nuestro espacio seleccionado"
+        venue_name = self._venue_name(state)
 
         prompt = (
             f"Redacta una invitación elegante y cálida para un evento de estilo '{b.style}' "
@@ -342,20 +366,27 @@ class GuestAgent(BaseAgent):
             f"Dirigida a {b.guests} invitados. El tono debe ser acorde al estilo '{b.style}'. "
             f"Incluye: apertura emotiva, detalles del evento (fecha, lugar, hora aproximada), "
             f"instrucciones de RSVP y cierre memorable. "
-            f"Idioma: español. Máximo 250 palabras."
+            f"Idioma: español. Texto plano, sin Markdown. Máximo 250 palabras."
         )
         system = "Eres un redactor creativo especializado en comunicación de eventos."
 
         llm_response = await llm.generate(prompt, system=system)
 
         if llm_response:
-            state.invitation = llm_response
-            logger.info("GuestAgent: invitación LLM (%d chars)", len(state.invitation))
+            state.invitation = _plain_text(llm_response)
+            state.invitation_source = "llm"
         else:
-            state.invitation = self._template_invitation(b, venue_name)
-            logger.info("GuestAgent: invitación por plantilla (Ollama no disponible)")
-
+            self.fallback(state)
+        logger.info("GuestAgent: origen=%s (%d chars)", state.invitation_source, len(state.invitation))
         return state
+
+    def fallback(self, state: EventState) -> None:
+        state.invitation = self._template_invitation(state.brief, self._venue_name(state))
+        state.invitation_source = "template"
+
+    @staticmethod
+    def _venue_name(state: EventState) -> str:
+        return state.venues[0]["name"] if state.venues else "nuestro espacio seleccionado"
 
     def _template_invitation(self, b: EventBrief, venue_name: str) -> str:
         return f"""✉ INVITACIÓN
@@ -380,6 +411,121 @@ Os pedimos que confirmáis vuestra asistencia antes de 15 días previos
 al evento, para poder organizarlo todo con el mimo que os merecéis.
 
 Con todo nuestro cariño,
-El equipo organizador
+El equipo organizador"""
 
-(*Invitación generada mediante plantilla — Ollama no disponible en este momento)"""
+
+# ---------------------------------------------------------------------------
+# Agente Crítico / Validador
+# ---------------------------------------------------------------------------
+
+class CriticAgent:
+    """
+    Agente final de validación. Comprueba:
+      • Coherencia presupuestaria (guardarraíl duro)
+      • Capacidad del local vs. número de invitados
+      • Completitud del plan (todas las secciones generadas)
+    Separa los problemas detectados de lo que no se ha podido comprobar: con datos
+    de OSM no se conocen disponibilidad ni precio, así que nunca «aprueba» un plan.
+    No llama a APIs externas — solo lógica sobre el estado.
+    """
+    name = "critic"
+
+    async def run(self, state: EventState) -> EventState:
+        issues: list[str] = []
+        suggestions: list[str] = []
+        pending: list[str] = []
+
+        if "budget" in state.brief.assumed:
+            pending.append(
+                f"Tu presupuesto: no lo indicabas y se ha supuesto {eur(state.brief.budget)}.")
+        if "guests" in state.brief.assumed:
+            pending.append(
+                f"El número de invitados: no lo indicabas y se han supuesto {state.brief.guests}.")
+
+        # ── GUARDARRAÍL PRESUPUESTARIO ──────────────────────────────────────
+        if not state.within_budget:
+            overrun = state.total_cost - state.brief.budget
+            pct = f" ({overrun / state.brief.budget * 100:.0f} %)" if state.brief.budget else ""
+            issues.append(
+                f"El coste estimado ({eur(state.total_cost)}) supera el presupuesto "
+                f"({eur(state.brief.budget)}) en {eur(overrun)}{pct}."
+            )
+            # Sugerencias con el ahorro calculado con el mismo modelo que CostAgent:
+            # local y catering son costes por persona, más la contingencia.
+            guests = state.brief.guests
+            if guests > 30:
+                fewer = int(guests * 0.8)
+                saving = state.total_cost * (guests - fewer) / guests
+                suggestions.append(
+                    f"Reducir la lista de {guests} a {fewer} invitados "
+                    f"ahorraría unos {eur(saving)}."
+                )
+            casual_cpp = CateringAgent.cost_per_person("casual")
+            cpp_saving = CateringAgent.cost_per_person(state.brief.style) - casual_cpp
+            if cpp_saving > 0:
+                saving = cpp_saving * guests * (1 + CostAgent.CONTINGENCY)
+                suggestions.append(
+                    f"Un catering de estilo casual ahorraría unos {eur(saving)}."
+                )
+            suggestions.append(
+                "Busca locales municipales o espacios comunitarios que suelen "
+                "tener tarifas más reducidas."
+            )
+
+        # ── CAPACIDAD DEL LOCAL ─────────────────────────────────────────────
+        for venue in state.venues[:1]:  # revisamos el local principal
+            try:
+                capacity = int(venue.get("capacity"))
+            except (TypeError, ValueError):
+                pending.append(
+                    f"El aforo de «{venue['name']}»: OpenStreetMap no lo indica y "
+                    f"necesitas espacio para {state.brief.guests} personas."
+                )
+            else:
+                if capacity < state.brief.guests:
+                    issues.append(
+                        f"El local «{venue['name']}» tiene capacidad declarada "
+                        f"para {capacity} personas, pero hay {state.brief.guests} invitados."
+                    )
+                    suggestions.append("Busca un local con mayor aforo.")
+            pending.append(f"La disponibilidad y el precio real de «{venue['name']}».")
+
+        # ── COMPLETITUD ─────────────────────────────────────────────────────
+        if state.venues_unavailable:
+            issues.append("No se han podido buscar locales: OpenStreetMap no responde.")
+            suggestions.append("Vuelve a generar el plan en unos minutos.")
+        elif not state.venues:
+            issues.append("No se encontraron locales reales en OSM — el plan está incompleto.")
+            suggestions.append(
+                "Prueba con otra zona cercana o amplía el radio en SEARCH_RADIUS_METERS."
+            )
+        if not state.agenda.strip():
+            issues.append("El programa del evento no fue generado.")
+        if not state.invitation.strip():
+            issues.append("El texto de invitación no fue generado.")
+
+        # ── VEREDICTO FINAL ─────────────────────────────────────────────────
+        status = "REQUIERE REVISIÓN" if issues else "FALTA COMPROBAR"
+        if issues:
+            n = len(issues)
+            summary = "Se ha detectado 1 problema." if n == 1 else f"Se han detectado {n} problemas."
+        else:
+            within = (
+                "No se han detectado problemas. " if "budget" in state.brief.assumed
+                else "El coste estimado entra en el presupuesto. "
+            )
+            summary = (
+                f"{within}"
+                "Confirma los puntos pendientes antes de reservar."
+            )
+
+        state.validation = {
+            "status": status,
+            "issues": issues,
+            "suggestions": suggestions,
+            "pending": pending,
+            "summary": summary,
+        }
+
+        logger.info("CriticAgent: %s — %d problemas", status, len(issues))
+        return state

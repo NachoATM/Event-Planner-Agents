@@ -1,20 +1,27 @@
 """Pruebas del plan sin red ni Ollama: los servicios externos se sustituyen por dobles."""
 
+import asyncio
 import json
+import logging
 import sys
 import unittest
-from datetime import datetime
+from datetime import date
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from fastapi.testclient import TestClient
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 import orchestrator
-from agents import UNKNOWN_DATE, CateringAgent, CostAgent, EventBrief, EventState
-from orchestrator import CriticAgent, Orchestrator, _find_city, _regex_parse, _to_number, parse_brief
+import parsing
+from agents import UNKNOWN_DATE, CateringAgent, CostAgent, CriticAgent, EventBrief, EventState
+from orchestrator import Orchestrator
+from parsing import BriefError, parse_brief
 from services import geocoding, places
+
+logging.disable(logging.CRITICAL)  # sin ruido en consola ni en logs/app.log
 
 VENUE = {"name": "Sala Azul", "capacity": "N/D"}
 
@@ -42,9 +49,27 @@ def http_returns(module, *responses):
     return patch.object(module.httpx, "AsyncClient", client), calls
 
 
+class Today(date):
+    """Fecha fija para que las pruebas no caduquen."""
+
+    @classmethod
+    def today(cls):
+        return cls(2026, 12, 27)
+
+
 class Parsing(unittest.IsolatedAsyncioTestCase):
-    def test_city_from_text(self):
-        cases = {
+    def setUp(self):
+        fixed = patch.object(parsing, "date", Today)
+        fixed.start()
+        self.addCleanup(fixed.stop)
+
+    def check(self, function, cases):
+        for text, expected in cases.items():
+            with self.subTest(text):
+                self.assertEqual(function(text), expected)
+
+    def test_city(self):
+        self.check(parsing._find_city, {
             "Boda en Sevilla en septiembre de 2027, 80 personas": "Sevilla",
             "Boda de 80 personas, estilo rústico, Valencia": "Valencia",
             "Quiero un espacio con jardín en Granada": "Granada",
@@ -59,59 +84,115 @@ class Parsing(unittest.IsolatedAsyncioTestCase):
             "Congreso en A Coruña del 3 al 5 de mayo": "A Coruña",
             "Retiro en Castilla y León y catering incluido": "Castilla y León",
             "Cena en L'Hospitalet de Llobregat": "L'Hospitalet de Llobregat",
+            "Cena en Navidad en Cuenca": "Cuenca",
             "cumpleaños 40 invitados en marzo": "",
             "Boda en Septiembre, 80 personas": "",
             "celebrar en un espacio con jardín": "",
-        }
-        for text, expected in cases.items():
-            with self.subTest(text):
-                self.assertEqual(_find_city(text), expected)
+        })
+
+    def test_guests(self):
+        self.check(parsing._find_guests, {
+            "Boda de 80 personas": 80,
+            "congreso de 1.500 personas": 1500,
+            "15000 asistentes": 15000,
+            "Boda para 80, en Málaga": 80,
+            "cena para unas 30": 30,
+            "60 invitadas": 60,
+            "presupuesto para 15.000 €": None,
+            "boda para 2027": None,
+            "retiro para 3 días": None,
+            "cena para 12 de mayo": None,
+            "Boda en Sevilla": None,
+        })
+
+    def test_budget(self):
+        self.check(parsing._find_budget, {
+            "15.000 €": 15000, "15,000 €": 15000, "15000 euros": 15000, "€15000": 15000,
+            "15k €": 15000, "1.5k €": 1500, "15 mil euros": 15000, "0 €": 0,
+            "presupuesto de 15000": 15000,
+            "presupuesto máximo de 15.000 €, 80 personas": 15000,
+            "menú de 50 € por persona, presupuesto 12.000 €": 12000,
+            "local 2.000 €, catering 5.000 €": 5000,
+            "presupuesto 8.000 €, señal de 10.000 €": 8000,
+            "menú de 50 € por persona": None,
+            "presupuesto para 80 personas": None,
+            "presupuesto ajustado, el 20 de mayo": None,
+        })
+
+    def test_style(self):
+        self.check(parsing._find_style, {
+            "cena informal": "casual", "cena formal": "formal", "boda rústica": "rústico",
+            "fiesta campestre": "campestre", "RUSTICO": "rústico", "eventos elegantes": "elegante",
+            "una comida": None,
+        })
+
+    def test_date(self):
+        self.check(parsing._find_date, {
+            "boda en marzo": "marzo de 2027",
+            "cena en diciembre": "diciembre de 2026",
+            "el 20 de diciembre": "20 de diciembre de 2027",
+            "12 de septiembre de 2027": "12 de septiembre de 2027",
+            "el 20/09/2027": "20 de septiembre de 2027",
+            "fiesta para personas mayores": None,
+        })
+        for text in ("boda en mayo de 2024", "el 01/02/2020", "31 de febrero de 2027"):
+            with self.subTest(text), self.assertRaises(BriefError) as caught:
+                parsing._find_date(text)
+            self.assertEqual(caught.exception.field, "date")
 
     def test_numbers(self):
-        cases = {
-            15000: 15000, "15.000 €": 15000, "15,000": 15000, "15.000,50": 15000.5,
-            "1.5k €": 1500, "1,5k": 1500, "15 mil": 15000, "80 personas": 80, "0 €": 0,
+        self.check(parsing._to_number, {
+            15000: 15000, "15.000,50": 15000.5, "1,5k": 1500, "80 personas": 80,
             None: None, "muchos": None, True: None, float("nan"): None, -5: None,
-        }
-        for value, expected in cases.items():
-            with self.subTest(value=value):
-                self.assertEqual(_to_number(value), expected)
-
-    def test_month_without_year_is_never_past(self):
-        with patch.object(orchestrator, "datetime") as fake:
-            fake.now.return_value = datetime(2026, 12, 27)
-            self.assertEqual(_regex_parse("boda en marzo")["date"], "marzo 2027")
-            self.assertEqual(_regex_parse("cena en diciembre")["date"], "diciembre 2026")
-        self.assertNotIn("date", _regex_parse("fiesta para personas mayores"))
+        })
 
     async def test_text_is_respected_when_form_is_empty(self):
         with llm_returns(""):
-            brief = await parse_brief(
-                "Boda en Sevilla el 12 de septiembre de 2027", city_override="", date_override="")
-        self.assertEqual((brief.city, brief.date), ("Sevilla", "12 septiembre 2027"))
+            brief = await parse_brief("Boda en Sevilla el 12 de septiembre de 2027", city_override="")
+        self.assertEqual((brief.city, brief.date), ("Sevilla", "12 de septiembre de 2027"))
 
     async def test_form_wins_when_filled(self):
-        with llm_returns('{"city": "Sevilla", "date": "mayo 2027"}'):
+        with llm_returns('{"city": "Sevilla"}'):
             brief = await parse_brief(
-                "Boda en Sevilla", city_override="Cádiz", date_override="2027-09-20")
-        self.assertEqual((brief.city, brief.date), ("Cádiz", "20 septiembre 2027"))
+                "Boda en Sevilla en mayo", city_override="Cádiz", date_override=date(2027, 9, 20))
+        self.assertEqual((brief.city, brief.date), ("Cádiz", "20 de septiembre de 2027"))
 
-    async def test_unknown_city_and_date_are_not_invented(self):
+    async def test_missing_data_is_marked_as_assumed(self):
         with llm_returns(""):
             brief = await parse_brief("Boda de 80 personas")
         self.assertEqual((brief.city, brief.date), ("", UNKNOWN_DATE))
+        self.assertEqual(brief.assumed, ["budget", "style"])
+
+    async def test_llm_fills_what_rules_miss(self):
+        output = '{"city": "cuenca", "guests": 80, "budget": 9000, "date": "Semana Santa", "style": "hippie"}'
+        with llm_returns(output):
+            brief = await parse_brief("boda en cuenca en Semana Santa, ochenta invitados, nueve mil euros")
+        self.assertEqual(
+            (brief.city, brief.guests, brief.budget, brief.date, brief.style, brief.assumed),
+            ("cuenca", 80, 9000, "Semana Santa", "hippie", []))
+
+    async def test_llm_cannot_override_or_invent(self):
+        output = '{"city": "Madrid", "guests": 200, "budget": 1, "date": "mayo 2024"}'
+        with llm_returns(output):
+            brief = await parse_brief("Boda en Sevilla, 80 personas, 15.000 €")
+        self.assertEqual(
+            (brief.city, brief.guests, brief.budget, brief.date), ("Sevilla", 80, 15000, UNKNOWN_DATE))
+        with llm_returns(output):
+            brief = await parse_brief("Boda en Sevilla")
+        self.assertEqual(brief.assumed, ["guests", "budget", "style"])
 
     async def test_odd_llm_output_does_not_break(self):
-        text = "Boda en Sevilla, 80 personas, 15.000 €"
         for output in (
             '{"guests": "80 personas", "budget": "15.000 €"}',
             '{"guests": null, "budget": "ni idea", "style": ["a", "b"], "city": "<ciudad>"}',
             '{"guests": 0, "budget": 0, "city": {"n": 1}}',
-            "no es json", "{roto}",
+            '```json\n{"guests": 80}\n```',
+            "no es json", "{roto}", "}{",
         ):
             with self.subTest(output), llm_returns(output):
-                brief = await parse_brief(text)
-                self.assertEqual((brief.city, brief.guests, brief.budget), ("Sevilla", 80, 15000))
+                brief = await parse_brief("Boda en Sevilla")
+                self.assertEqual(brief.city, "Sevilla")
+                self.assertIn(brief.guests, (50, 80))
 
 
 class Critic(unittest.IsolatedAsyncioTestCase):
@@ -243,6 +324,74 @@ class Pipeline(unittest.IsolatedAsyncioTestCase):
         self.assertIn("no responde", down["warnings"][0])
         self.assertFalse(empty["venues_unavailable"])
         self.assertIn("No se encontraron", empty["warnings"][0])
+
+    async def test_assumed_budget_is_not_validated(self):
+        validation = (await self.run_plan("Boda en Valencia, 20 personas"))[-1]["data"]["validation"]
+        self.assertIn("supuesto", validation["pending"][0])
+        self.assertNotIn("presupuesto", validation["summary"])
+
+    async def test_past_date_is_rejected(self):
+        event = (await self.run_plan("Boda en Valencia en mayo de 2020"))[-1]
+        self.assertEqual((event["type"], event["field"]), ("error", "date"))
+
+    async def test_slow_services_keep_a_complete_plan(self):
+        async def never(*args, **kwargs):
+            await asyncio.sleep(60)
+
+        async def slow_llm(*args, as_json=False, **kwargs):
+            return "" if as_json else await never()
+
+        with patch.object(orchestrator, "PIPELINE_TIMEOUT", 0.2), \
+                patch("services.llm.generate", AsyncMock(side_effect=slow_llm)), \
+                patch("services.geocoding.geocode_city", AsyncMock(return_value=(39.4, -0.3))), \
+                patch("services.places.search_event_venues", AsyncMock(return_value=[VENUE])), \
+                patch("services.places.search_restaurants", never):
+            events = [e async for e in Orchestrator().run("Boda en Valencia, 80 personas")]
+        plan = events[-1]["data"]
+        self.assertEqual(events[-1]["type"], "complete")
+        self.assertEqual(plan["venues"], [VENUE])
+        self.assertTrue(plan["restaurants_unavailable"])
+        self.assertGreater(plan["total_cost"], 0)
+        self.assertEqual((plan["agenda_source"], plan["invitation_source"]), ("template", "template"))
+
+    async def test_texts_are_clean_and_declare_their_source(self):
+        plan = (await self.run_plan("Boda en Valencia"))[-1]["data"]
+        self.assertEqual(plan["invitation_source"], "template")
+        self.assertNotIn("Ollama", plan["agenda"] + plan["invitation"])
+
+        with llm_returns("## Programa\n**12:00** — Bienvenida"), \
+                patch("services.geocoding.geocode_city", AsyncMock(return_value=(39.4, -0.3))), \
+                patch("services.places.search_event_venues", AsyncMock(return_value=[VENUE])), \
+                patch("services.places.search_restaurants", AsyncMock(return_value=[])):
+            plan = [e async for e in Orchestrator().run("Boda en Valencia")][-1]["data"]
+        self.assertEqual(plan["agenda_source"], "llm")
+        self.assertEqual(plan["agenda"], "Programa\n12:00 — Bienvenida")
+
+
+class Api(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from main import app
+        cls.client = TestClient(app)
+
+    def test_page_only_loads_local_assets(self):
+        page = self.client.get("/").text
+        self.assertNotRegex(page, r'(?:src|href)="https?://')
+        for path in ("app.css", "app.js", "vendor/leaflet/leaflet.js", "vendor/leaflet/leaflet.css",
+                     "vendor/fonts/inter.woff2"):
+            self.assertIn(self.client.get(f"/static/{path}").status_code, (200,), path)
+
+    def test_invalid_requests(self):
+        for body, field in (({"brief": " "}, "brief"), ({"brief": "x", "date": "2027-13-45"}, "date"),
+                            ({"brief": "x", "city": "x" * 101}, "city")):
+            response = self.client.post("/plan", json=body)
+            self.assertEqual(response.status_code, 422)
+            self.assertEqual(response.json()["detail"][0]["loc"][-1], field)
+
+    def test_empty_form_fields_are_accepted(self):
+        with llm_returns(""):
+            response = self.client.post("/plan", json={"brief": "Boda", "city": "", "date": ""})
+        self.assertIn('"field": "city"', response.text)
 
 
 if __name__ == "__main__":

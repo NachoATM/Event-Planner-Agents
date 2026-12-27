@@ -10,7 +10,7 @@
 
 ---
 
-Un sistema inteligente de **orquestador + agentes especialistas** para planificar eventos en España. El modelo de IA corre **en local** (Ollama), sin APIs de pago ni suscripciones. Necesita conexión a internet para consultar OpenStreetMap (la zona del evento se envía a Nominatim y sus coordenadas a Overpass) y para cargar el mapa y las tipografías.
+Un sistema inteligente de **orquestador + agentes especialistas** para planificar eventos en España. El modelo de IA corre **en local** (Ollama), sin APIs de pago ni suscripciones. Necesita conexión a internet para consultar OpenStreetMap (la zona del evento se envía a Nominatim y sus coordenadas a Overpass) y para cargar las imágenes del mapa.
 
 Escribe un brief en lenguaje natural y los agentes coordinados en tiempo real te devolverán locales reales de OpenStreetMap, estimación orientativa de costes, programa del evento y el texto de la invitación.
 
@@ -35,7 +35,7 @@ graph TD
     Usuario[👤 Usuario <br><i>Texto libre</i>] --> ORQ
 
     subgraph Orquestación Central
-        ORQ["🧠 ORQUESTADOR<br>1. Parsea brief (LLM ➔ regex)<br>2. Geocodifica ciudad (Nominatim)<br>3. Llama agentes en orden<br>4. Fusiona estado y emite SSE"]
+        ORQ["🧠 ORQUESTADOR<br>1. Parsea brief (reglas + LLM)<br>2. Geocodifica ciudad (Nominatim)<br>3. Llama agentes en orden<br>4. Fusiona estado y emite SSE"]
     end
     class ORQ orquestador;
 
@@ -76,7 +76,7 @@ graph TD
 
 | # | Agente | Herramienta Principal | 🛡️ Mecanismo de Fallback |
 | :--- | :--- | :--- | :--- |
-| **1** | `Parser` | LLM (Ollama) | Regex + heurísticos en español |
+| **1** | `Parser` | Reglas en español + LLM (Ollama) para lo que no entienden | Valores supuestos, marcados en la ficha |
 | **2** | `Geocoder` | Nominatim (OSM) | Tabla interna de ciudades españolas; si no reconoce la zona, la pide |
 | **3** | `VenueAgent` | Overpass API | Aviso en UI + coste estimado por persona |
 | **4** | `CateringAgent` | Overpass API | Aviso en UI + coste base por estilo |
@@ -141,7 +141,9 @@ Abra su navegador web en: **`http://localhost:8000`**
 
 #### Ejecutar las pruebas (sin red ni Ollama)
 
+    pip install -r requirements-dev.txt
     python -m unittest discover tests
+    ruff check .
 
 > [!TIP]
 > **¿Sin GPU o sin Ollama?** No te preocupes. Si el sistema detecta que Ollama no está corriendo, activará automáticamente los fallbacks de expresiones regulares y plantillas. Ideal para demostraciones ligeras.
@@ -190,7 +192,7 @@ curl -X POST http://localhost:8000/plan \
   -d '{
     "brief": "Boda de 80 personas, presupuesto 15000 euros, estilo rustico",
     "city": "Costa Brava",
-    "date": "2026-09-20"
+    "date": "2027-09-20"
   }' \
   --no-buffer
 
@@ -204,12 +206,12 @@ Para garantizar respuestas fiables y evitar las alucinaciones típicas de los LL
 
 1. ❌ **Cero Locales Inventados:** Toda localización o restaurante proviene estrictamente de nodos reales extraídos de OpenStreetMap.
 2. 🧮 **Presupuestos Blindados:** La matemática del coste jamás se delega al LLM. El `CostAgent` opera mediante lógica aritmética determinista en Python.
-3. 📉 **Degradación Elegante:** Si Ollama se desconecta o sufre un timeout, el sistema no rompe; usa un analizador por reglas y plantillas.
+3. 📉 **Degradación Elegante:** Si Ollama no responde, el plan se completa con reglas y plantillas, y la interfaz lo indica.
 4. ⚠️ **Aviso Legal Automatizado:** Todo plan generado incluye el disclaimer obligatorio: *"Nada aquí constituye una reserva real"*.
 5. 🔗 **Trazabilidad:** Cada local propuesto incluye el enlace a su ficha en `openstreetmap.org`.
 6. ⚖️ **Validación del Crítico:** El `CriticAgent` revisa presupuesto, aforo y completitud, y enumera lo que no ha podido comprobar. No aprueba ni rehace el plan: la decisión es del usuario.
-7. ⏱️ **Protección contra Bloqueos:** El pipeline está protegido por un timeout estricto mediante `asyncio.timeout`.
-8. 🛑 **Entradas y salidas controladas:** El tamaño del brief está limitado, la salida del LLM se valida antes de usarla y los datos externos se escapan al mostrarlos.
+7. ⏱️ **Protección contra Bloqueos:** Cada paso tiene un límite de tiempo. Si lo agota se usa su alternativa y se conserva todo lo ya calculado.
+8. 🛑 **Entradas y salidas controladas:** El tamaño del brief está limitado, la salida del LLM se valida antes de usarla (una ciudad o fecha que no esté en el texto se descarta) y los datos externos se escapan al mostrarlos.
 
 ---
 
@@ -222,7 +224,7 @@ Para garantizar respuestas fiables y evitar las alucinaciones típicas de los LL
 | `OVERPASS_URL` | `https://overpass-api.de/api/interpreter` | Servidor público para las consultas de OpenStreetMap. |
 | `NOMINATIM_URL` | `https://nominatim.openstreetmap.org` | Servidor para la resolución de coordenadas geográficas. |
 | `SEARCH_RADIUS_METERS` | `10000` | Radio máximo de búsqueda periférica (en metros). |
-| `PIPELINE_TIMEOUT_SECONDS` | `120` | Tiempo de gracia máximo antes de detener el plan. |
+| `PIPELINE_TIMEOUT_SECONDS` | `120` | Tiempo máximo del plan; los pasos que no lleguen usan su alternativa. |
 
 ---
 
@@ -231,14 +233,17 @@ Para garantizar respuestas fiables y evitar las alucinaciones típicas de los LL
 ```text
 event-planner-agents/
 ├── main.py                  # Punto de entrada FastAPI (Rutas UI, API y SSE)
-├── orchestrator.py          # Core del sistema: Orquestador y CriticAgent
-├── agents.py                # Definición de los 5 agentes especialistas y modelos de datos (dataclasses)
+├── orchestrator.py          # Orquestador: secuencia, límites de tiempo y eventos
+├── parsing.py               # Texto libre → ficha del evento
+├── agents.py                # Agentes especialistas, CriticAgent y modelos de datos (dataclasses)
 ├── services/                # Servicios y APIs externas
 │   ├── llm.py               # Conector de Ollama
 │   ├── geocoding.py         # Cliente de Nominatim con caché en memoria integrado
 │   └── places.py            # Cliente de Overpass API con reintentos automáticos
 ├── static/                  # Frontend de la aplicación
-│   └── index.html           # SPA Vanilla JS: Renderizado de mapa, timeline y tarjetas
+│   ├── index.html           # Estructura de la página
+│   ├── app.css / app.js     # Estilos y lógica (JavaScript sin framework)
+│   └── vendor/              # Leaflet y tipografías, con sus licencias
 ├── tests/                   # Pruebas automáticas sin red ni Ollama
 ├── logs/                    # Registro rotativo de auditoría técnica del sistema
 └── docs/                    # Documentación del sistema

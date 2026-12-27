@@ -11,7 +11,6 @@ GeocodingError: nunca se sustituye por otra ciudad sin avisar al usuario.
 import logging
 import os
 import time
-from typing import Tuple
 
 import httpx
 
@@ -31,7 +30,7 @@ _GEO_CACHE_TTL = 3600  # 1 hour
 _AREA_CLASSES = {"place", "boundary", "natural"}
 
 # Coordenadas de respaldo para ciudades españolas frecuentes
-_FALLBACK: dict[str, Tuple[float, float]] = {
+_FALLBACK: dict[str, tuple[float, float]] = {
     "madrid":    (40.4168, -3.7038),
     "barcelona": (41.3851,  2.1734),
     "valencia":  (39.4699, -0.3763),
@@ -88,7 +87,7 @@ def known_cities() -> tuple[str, ...]:
     return tuple(sorted(_FALLBACK, key=len, reverse=True))
 
 
-async def geocode_city(city: str) -> Tuple[float, float]:
+async def geocode_city(city: str) -> tuple[float, float]:
     """
     Devuelve (lat, lon) para la ciudad indicada.
     Prioridad: cache → Nominatim restringido a España → tabla de fallback.

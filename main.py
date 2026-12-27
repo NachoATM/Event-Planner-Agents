@@ -10,16 +10,17 @@ Flujo:
          → UI renderiza timeline + mapa + tarjetas de resultados
 """
 
-import asyncio
 import json
 import logging
 import logging.handlers
 import os
+from datetime import date as Date
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi import FastAPI
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 load_dotenv()  # Carga .env si existe
@@ -45,8 +46,6 @@ logging.getLogger().addHandler(_file_handler)
 
 logger = logging.getLogger(__name__)
 
-_PIPELINE_TIMEOUT = int(os.getenv("PIPELINE_TIMEOUT_SECONDS", "120"))
-
 app = FastAPI(
     title="Event Planner Agents",
     description="Sistema multiagente para planificación de eventos",
@@ -63,7 +62,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 class PlanRequest(BaseModel):
     brief: str = Field(..., min_length=1, max_length=2000)
     city: str | None = Field(default=None, max_length=100)
-    date: str | None = Field(default=None, max_length=20)
+    date: Date | None = None
 
     @field_validator("brief")
     @classmethod
@@ -71,6 +70,11 @@ class PlanRequest(BaseModel):
         if not v.strip():
             raise ValueError("El brief no puede estar vacío")
         return v
+
+    @field_validator("date", mode="before")
+    @classmethod
+    def empty_date_is_none(cls, v):
+        return v or None  # el formulario envía "" cuando no hay fecha
 
 
 # ---------------------------------------------------------------------------
@@ -92,22 +96,10 @@ async def plan_event(req: PlanRequest):
     orchestrator = Orchestrator()
 
     async def event_stream():
-        async def _run():
-            async for step in orchestrator.run(
-                req.brief.strip(),
-                city=req.city,
-                date=req.date,
-            ):
-                yield step
-
+        # El orquestador limita el tiempo de cada paso y siempre termina
         try:
-            async with asyncio.timeout(_PIPELINE_TIMEOUT):
-                async for step in _run():
-                    payload = json.dumps(step, ensure_ascii=False)
-                    yield f"data: {payload}\n\n"
-        except TimeoutError:
-            logger.error("Pipeline timeout tras %ds", _PIPELINE_TIMEOUT)
-            yield f"data: {json.dumps({'type': 'error', 'message': f'El pipeline tardó más de {_PIPELINE_TIMEOUT}s. Inténtalo de nuevo.'}, ensure_ascii=False)}\n\n"
+            async for step in orchestrator.run(req.brief.strip(), city=req.city, date=req.date):
+                yield f"data: {json.dumps(step, ensure_ascii=False)}\n\n"
         except Exception as exc:
             logger.exception("Error catastrófico en el orquestador")
             error_payload = json.dumps(
@@ -152,7 +144,18 @@ async def health():
 # Frontend — sirve el index.html como ruta raíz
 # ---------------------------------------------------------------------------
 
-@app.get("/", response_class=HTMLResponse)
+class _Static(StaticFiles):
+    """Obliga al navegador a revalidar: evita mezclar HTML nuevo con JS antiguo."""
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+app.mount("/static", _Static(directory=STATIC_DIR), name="static")
+
+
+@app.get("/")
 async def serve_ui():
-    html_path = STATIC_DIR / "index.html"
-    return HTMLResponse(content=html_path.read_text(encoding="utf-8"))
+    return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})

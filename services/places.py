@@ -37,14 +37,19 @@ class PlacesUnavailable(Exception):
 
 
 # Tags OSM considerados espacios válidos para eventos
-_VENUE_TAGS = [
+_VENUE_TAGS = (
     '"amenity"="events_venue"',
     '"amenity"="community_centre"',
     '"amenity"="conference_centre"',
     '"amenity"="social_centre"',
     '"leisure"="sports_hall"',
     '"building"="civic"',
-]
+)
+_RESTAURANT_TAGS = (
+    '"amenity"="restaurant"',
+    '"amenity"="banquet_hall"',
+    '"amenity"="catering"',
+)
 
 
 def _osm_url(element: dict) -> str:
@@ -103,124 +108,71 @@ async def _run_query(query: str) -> list[dict]:
     raise PlacesUnavailable(str(last_exc)) from last_exc
 
 
-async def search_event_venues(lat: float, lon: float, limit: int = 5) -> list[dict[str, Any]]:
+async def _search(tags: tuple[str, ...], lat: float, lon: float, limit: int) -> list[dict]:
     """
-    Busca espacios para eventos en OSM cerca de (lat, lon).
-    Devuelve lista de dicts con name, type, address, lat, lon, osm_url, source.
-    La lista puede estar vacía si OSM no tiene cobertura en esa zona.
+    Busca elementos con nombre que tengan alguno de los tags cerca de (lat, lon).
+    Devuelve los elementos OSM sin duplicados por nombre, como mucho `limit`.
+    Los fallos del servicio no se guardan en caché.
     """
-    cache_key = f"venues:{round(lat, 2)},{round(lon, 2)}:{SEARCH_RADIUS}"
+    cache_key = f"{tags[0]}:{round(lat, 2)},{round(lon, 2)}:{SEARCH_RADIUS}:{limit}"
     cached = _PLACES_CACHE.get(cache_key)
     if cached and time.monotonic() < cached[1]:
-        logger.info("Places cache hit (venues) para (%.2f, %.2f)", lat, lon)
+        logger.info("Places cache hit: %s", cache_key)
         return cached[0]
 
-    # Construimos la query uniendo todos los tipos de local válidos
-    tag_selectors = "\n  ".join(
-        f"node[{tag}](around:{SEARCH_RADIUS},{lat},{lon});\n"
-        f"  way[{tag}](around:{SEARCH_RADIUS},{lat},{lon});\n"
-        f"  relation[{tag}](around:{SEARCH_RADIUS},{lat},{lon});"
-        for tag in _VENUE_TAGS
-    )
+    selectors = "\n".join(f"  nwr[{tag}](around:{SEARCH_RADIUS},{lat},{lon});" for tag in tags)
     query = (
         f"[out:json][timeout:{_QUERY_TIMEOUT}];\n"
-        f"(\n  {tag_selectors}\n);\n"
+        f"(\n{selectors}\n);\n"
         f"out center body {limit * 6};"
     )
+    by_name: dict[str, dict] = {}
+    for element in await _run_query(query):
+        name = _best_name(element.get("tags", {}))
+        if name:
+            by_name.setdefault(name, element)
 
-    elements = await _run_query(query)
-    venues: list[dict] = []
-    seen: set[str] = set()
+    results = list(by_name.values())[:limit]
+    _PLACES_CACHE[cache_key] = (results, time.monotonic() + _PLACES_CACHE_TTL)
+    logger.info("Overpass %s: %d resultado(s) en radio %dm", tags[0], len(results), SEARCH_RADIUS)
+    return results
 
-    for el in elements:
-        tags = el.get("tags", {})
-        name = _best_name(tags)
-        if not name or name in seen:
-            continue
-        seen.add(name)
 
-        address_parts = filter(None, [
-            tags.get("addr:street", ""),
-            tags.get("addr:housenumber", ""),
-            tags.get("addr:city", ""),
-        ])
-        item_lat, item_lon = _coords(el, lat, lon)
+def _place(element: dict, lat: float, lon: float) -> dict[str, Any]:
+    """Datos comunes a locales y restaurantes."""
+    tags = element.get("tags", {})
+    address = " ".join(filter(None, (
+        tags.get("addr:street"), tags.get("addr:housenumber"), tags.get("addr:city"))))
+    item_lat, item_lon = _coords(element, lat, lon)
+    return {
+        "name": _best_name(tags),
+        "address": address or "Dirección no disponible",
+        "phone": tags.get("phone", ""),
+        "website": tags.get("website", ""),
+        "lat": item_lat,
+        "lon": item_lon,
+        "osm_url": _osm_url(element),
+        "source": "OpenStreetMap / Overpass API",  # Atribución obligatoria
+    }
+
+
+async def search_event_venues(lat: float, lon: float, limit: int = 5) -> list[dict[str, Any]]:
+    """Espacios para eventos cerca de (lat, lon). Vacía si OSM no tiene ninguno."""
+    venues = []
+    for element in await _search(_VENUE_TAGS, lat, lon, limit):
+        tags = element["tags"]
         venues.append({
-            "name": name,
+            **_place(element, lat, lon),
             "type": tags.get("amenity") or tags.get("leisure") or tags.get("building", "espacio"),
-            "address": " ".join(address_parts).strip() or "Dirección no disponible",
             "capacity": tags.get("capacity", "N/D"),
-            "phone": tags.get("phone", ""),
-            "website": tags.get("website", ""),
-            "lat": item_lat,
-            "lon": item_lon,
-            "osm_url": _osm_url(el),
-            "source": "OpenStreetMap / Overpass API",  # Atribución obligatoria
         })
-        if len(venues) >= limit:
-            break
-
-    _PLACES_CACHE[cache_key] = (venues, time.monotonic() + _PLACES_CACHE_TTL)
-    logger.info("search_event_venues: %d resultado(s) en radio %dm", len(venues), SEARCH_RADIUS)
     return venues
 
 
 async def search_restaurants(lat: float, lon: float, limit: int = 5) -> list[dict[str, Any]]:
-    """
-    Busca restaurantes y salones de banquetes en OSM cerca de (lat, lon).
-    """
-    cache_key = f"restaurants:{round(lat, 2)},{round(lon, 2)}:{SEARCH_RADIUS}"
-    cached = _PLACES_CACHE.get(cache_key)
-    if cached and time.monotonic() < cached[1]:
-        logger.info("Places cache hit (restaurants) para (%.2f, %.2f)", lat, lon)
-        return cached[0]
-
-    query = (
-        f"[out:json][timeout:{_QUERY_TIMEOUT}];\n"
-        f"(\n"
-        f'  node["amenity"="restaurant"](around:{SEARCH_RADIUS},{lat},{lon});\n'
-        f'  way["amenity"="restaurant"](around:{SEARCH_RADIUS},{lat},{lon});\n'
-        f'  relation["amenity"="restaurant"](around:{SEARCH_RADIUS},{lat},{lon});\n'
-        f'  node["amenity"="banquet_hall"](around:{SEARCH_RADIUS},{lat},{lon});\n'
-        f'  way["amenity"="banquet_hall"](around:{SEARCH_RADIUS},{lat},{lon});\n'
-        f'  relation["amenity"="banquet_hall"](around:{SEARCH_RADIUS},{lat},{lon});\n'
-        f'  node["amenity"="catering"](around:{SEARCH_RADIUS},{lat},{lon});\n'
-        f'  way["amenity"="catering"](around:{SEARCH_RADIUS},{lat},{lon});\n'
-        f'  relation["amenity"="catering"](around:{SEARCH_RADIUS},{lat},{lon});\n'
-        f");\n"
-        f"out center body {limit * 6};"
-    )
-
-    elements = await _run_query(query)
-    restaurants: list[dict] = []
-    seen: set[str] = set()
-
-    for el in elements:
-        tags = el.get("tags", {})
-        name = _best_name(tags)
-        if not name or name in seen:
-            continue
-        seen.add(name)
-
-        address_parts = filter(None, [
-            tags.get("addr:street", ""),
-            tags.get("addr:housenumber", ""),
-        ])
-        item_lat, item_lon = _coords(el, lat, lon)
-        restaurants.append({
-            "name": name,
-            "cuisine": tags.get("cuisine", "variada").replace(";", ", "),
-            "address": " ".join(address_parts).strip() or "Dirección no disponible",
-            "phone": tags.get("phone", ""),
-            "website": tags.get("website", ""),
-            "lat": item_lat,
-            "lon": item_lon,
-            "osm_url": _osm_url(el),
-            "source": "OpenStreetMap / Overpass API",
-        })
-        if len(restaurants) >= limit:
-            break
-
-    _PLACES_CACHE[cache_key] = (restaurants, time.monotonic() + _PLACES_CACHE_TTL)
-    logger.info("search_restaurants: %d resultado(s)", len(restaurants))
-    return restaurants
+    """Restaurantes y salones de banquetes cerca de (lat, lon)."""
+    return [
+        {**_place(element, lat, lon),
+         "cuisine": element["tags"].get("cuisine", "variada").replace(";", ", ")}
+        for element in await _search(_RESTAURANT_TAGS, lat, lon, limit)
+    ]

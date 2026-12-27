@@ -21,9 +21,12 @@ OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
 
 
-async def generate(prompt: str, system: str = "", timeout: float = 90.0) -> str:
+async def generate(
+    prompt: str, system: str = "", timeout: float = 90.0, as_json: bool = False
+) -> str:
     """
     Envía un prompt a Ollama y devuelve el texto generado.
+    Con as_json pide salida JSON y temperatura 0 (extracción, no redacción).
     Devuelve "" si Ollama no está disponible — los llamadores deben manejar esto.
     """
     payload = {
@@ -32,11 +35,13 @@ async def generate(prompt: str, system: str = "", timeout: float = 90.0) -> str:
         "system": system,
         "stream": False,
         "options": {
-            "temperature": 0.7,
+            "temperature": 0 if as_json else 0.7,
             "num_predict": 600,
             "top_p": 0.9,
         },
     }
+    if as_json:
+        payload["format"] = "json"
     try:
         async with httpx.AsyncClient(timeout=timeout) as client:
             resp = await client.post(f"{OLLAMA_HOST}/api/generate", json=payload)
