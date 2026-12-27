@@ -182,6 +182,10 @@ json
 3. Presiona **"Planificar evento"** (o usa el atajo `Ctrl + Enter`).
 4. **Línea de tiempo en vivo:** Verás cómo cada agente se ilumina en tiempo real mientras procesa la información mediante Server-Sent Events (SSE).
 5. Explora los locales mapeados sobre el visor interactivo de **Leaflet**.
+6. **Ajusta el plan:** corrige la ficha, elige local y catering (o escribe los tuyos), pon tus tarifas reales, añade conceptos y edita los textos. El total y la validación se recalculan al momento.
+7. **Prepara la propuesta:** añade cliente, nombre de tu negocio y logotipo, y guárdala como PDF desde la ventana de impresión del navegador.
+
+> El servidor no guarda planes: si recargas la página, el plan se pierde. Los datos de tu negocio se recuerdan solo en tu navegador.
 
 ### 💻 Desde la API (Terminal)
 
@@ -195,6 +199,15 @@ curl -X POST http://localhost:8000/plan \
     "date": "2027-09-20"
   }' \
   --no-buffer
+
+Otros endpoints, los que usa la interfaz para editar un plan:
+
+| Endpoint | Uso |
+| --- | --- |
+| `GET /options` | Tipos de evento y requisitos admitidos en la ficha. |
+| `POST /plan` con `details` | Busca de nuevo a partir de una ficha editada, sin analizar el texto. |
+| `POST /plan/update` | Recalcula costes, validación y plantillas con los datos y precios enviados. No usa IA ni red. |
+| `POST /plan/text` | Vuelve a redactar solo el programa (`agenda`) o la invitación (`invitation`). |
 
 
 
@@ -237,6 +250,7 @@ event-planner-agents/
 ├── orchestrator.py          # Orquestador: secuencia, límites de tiempo y eventos
 ├── events.py                # Tipos de evento y requisitos: palabras, locales, plantillas
 ├── parsing.py               # Texto libre → ficha del evento
+├── editing.py               # Edición del plan: recálculo y regeneración de textos
 ├── agents.py                # Agentes especialistas, CriticAgent y modelos de datos (dataclasses)
 ├── services/                # Servicios y APIs externas
 │   ├── llm.py               # Conector de Ollama
@@ -244,7 +258,10 @@ event-planner-agents/
 │   └── places.py            # Cliente de Overpass API: búsqueda y orden por idoneidad
 ├── static/                  # Frontend de la aplicación
 │   ├── index.html           # Estructura de la página
-│   ├── app.css / app.js     # Estilos y lógica (JavaScript sin framework)
+│   ├── app.css              # Estilos, incluida la impresión de la propuesta
+│   ├── app.js               # Formulario, progreso, mapa y validación
+│   ├── edit.js              # Plan editable: ficha, lugares, costes y textos
+│   ├── proposal.js          # Propuesta para el cliente
 │   └── vendor/              # Leaflet y tipografías, con sus licencias
 ├── tests/                   # Pruebas automáticas sin red ni Ollama
 ├── logs/                    # Registro rotativo de auditoría técnica del sistema

@@ -60,8 +60,11 @@ function fillExample() {
 /* ============================================================
    INICIO DEL PLAN — SSE vía fetch + ReadableStream
    ============================================================ */
-async function startPlan() {
-  const briefText = document.getElementById("brief").value.trim();
+/* Sin argumento analiza el texto; con una ficha editada busca de nuevo sin analizarlo */
+async function startPlan(details = null) {
+  const briefText = details ? details.raw_text : document.getElementById("brief").value.trim();
+  if (document.getElementById("plan-btn").disabled) return;  // ya hay un plan en marcha
+  if (!details && plan?.touched && !confirm("Se creará un plan nuevo y se perderán tus cambios. ¿Continuar?")) return;
   const city = document.getElementById("city").value.trim();
   const date = document.getElementById("event-date").value;
   clearError();
@@ -70,7 +73,7 @@ async function startPlan() {
     return;
   }
 
-  // Reset UI
+  const before = plan;
   resetUI();
   setLoading(true);
   let finished = false; // true al recibir "complete" o "error"
@@ -81,8 +84,9 @@ async function startPlan() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         brief: briefText,
-        city,
-        date,
+        city: details ? null : city,
+        date: details ? null : date,
+        details,
       }),
     });
 
@@ -112,7 +116,7 @@ async function startPlan() {
           if (line.startsWith("data: ")) {
             const event = JSON.parse(line.slice(6));
             if (event.type !== "step") finished = true;
-            handleEvent(event);
+            await handleEvent(event, Boolean(details));
           }
         }
       }
@@ -128,17 +132,19 @@ async function startPlan() {
   } finally {
     setLoading(false);
     stopPulse();
+    // Si la nueva búsqueda falla, el plan anterior sigue disponible
+    if (before && plan === before) showPreviousPlan(Boolean(details));
   }
 }
 
 /* ============================================================
    MANEJO DE EVENTOS SSE
    ============================================================ */
-function handleEvent(evt) {
+async function handleEvent(evt, keepEdits) {
   if (evt.type === "step") {
     renderTimelineStep(evt);
   } else if (evt.type === "complete") {
-    renderResults(evt.data);
+    await renderResults(evt.data, keepEdits);
   } else if (evt.type === "error") {
     showGlobalError(evt.message, evt.field);
   }
@@ -180,10 +186,10 @@ function formatStepData(agent, data) {
   if (!data || Object.keys(data).length === 0) return "";
   const d = data;
   if (agent === "geocoder")  return `${d.lat}°N · ${d.lon}°E`;
-  if (agent === "parser")    return `${d.city || "zona sin identificar"} · ${d.guests} inv. · €${fmtNum(d.budget)} · ${d.date}`;
-  if (agent === "venue")     return `${d.count} locales · €${fmtNum(d.cost)} estimado`;
-  if (agent === "catering")  return `${d.count} restaurantes · €${fmtNum(d.cost)} estimado`;
-  if (agent === "cost")      return `Total €${fmtNum(d.total)} / €${fmtNum(d.budget)} · ${d.within_budget ? "✓ OK" : "✗ Excedido"}`;
+  if (agent === "parser")    return `${d.city || "zona sin identificar"} · ${d.guests} inv. · ${eur(d.budget)} · ${d.date}`;
+  if (agent === "venue")     return `${d.count} locales`;
+  if (agent === "catering")  return `${d.count} opciones`;
+  if (agent === "cost")      return `Total ${eur(d.total)} de ${eur(d.budget)} · ${d.within_budget ? "✓ OK" : "✗ Excedido"}`;
   if (agent === "agenda")    return d.preview ? `"${d.preview}"` : "";
   if (agent === "guests")    return d.preview ? `"${d.preview}"` : "";
   if (agent === "critic")    return d.summary || "";
@@ -193,51 +199,13 @@ function formatStepData(agent, data) {
 /* ============================================================
    RENDERIZADO DE RESULTADOS FINALES
    ============================================================ */
-function renderResults(data) {
+async function renderResults(data, keepEdits) {
   const wrapper = document.getElementById("results-wrapper");
   wrapper.style.display = "";
-
-  renderBriefCard(data.brief);
   renderMap(data);
-  renderPlaces("venues-list", data.venues, data.venues_unavailable,
-    "OpenStreetMap no tiene locales adecuados en esta zona. Prueba con una ciudad cercana.",
-    v => [v.type, v.capacity !== "N/D" ? `Aforo: ${v.capacity}` : "Aforo sin confirmar"]);
-  renderPlaces("restaurants-list", data.restaurants, data.restaurants_unavailable,
-    "No se han encontrado empresas de catering ni restaurantes con contacto en la zona.",
-    r => [r.type, r.cuisine]);
-  renderBudget(data);
-  renderText("agenda", data.agenda, data.agenda_source, "Sin programa generado");
-  renderText("invite", data.invitation, data.invitation_source, "Sin invitación generada");
-  renderValidation(data.validation);
   renderWarnings(data.warnings);
-
-  // Scroll suave a los resultados
+  await openPlan(data, keepEdits);
   setTimeout(() => wrapper.scrollIntoView({ behavior: "smooth", block: "start" }), 100);
-}
-
-/* Ficha del evento */
-function renderBriefCard(b) {
-  const chips = document.getElementById("brief-chips");
-  const llmTag = b.llm_used
-    ? `<span class="chip chip-llm">LLM ✓</span>`
-    : `<span class="chip chip-llm" style="opacity:.6">regex fallback</span>`;
-  const chip = (field, label, value) => {
-    const assumed = b.assumed.includes(field);
-    return `<span class="chip${assumed ? " chip-assumed" : ""}">
-      <span class="chip-label">${label}</span> ${escHtml(value)}${assumed ? " <em>supuesto</em>" : ""}</span>`;
-  };
-  chips.innerHTML = `
-    ${chip("event_type", "Tipo", b.event_type)}
-    ${chip("city", "Ciudad", b.city)}
-    ${chip("guests", "Invitados", fmtNum(b.guests))}
-    ${chip("budget", "Presupuesto", `€${fmtNum(b.budget)}`)}
-    ${chip("date", "Fecha", b.date)}
-    ${chip("style", "Estilo", b.style)}
-    ${b.needs.length ? chip("needs", "Requisitos", b.needs.join(", ")) : ""}
-    ${llmTag}`;
-  document.getElementById("assumed-note").textContent = b.assumed.length
-    ? "Los datos supuestos no estaban en tu texto. Añádelos y vuelve a planificar para ajustar el plan."
-    : "";
 }
 
 /* Mapa: si falla, el resto del plan se muestra igual */
@@ -307,80 +275,6 @@ function addMapMarkers(venues, restaurants, fallbackCoords) {
   }
 }
 
-/* Locales y catering: misma ficha, del más al menos adecuado */
-function placeCard(p, details) {
-  const meta = [
-    ...details,
-    p.distance_km != null ? `a ${p.distance_km.toLocaleString("es-ES")} km del centro` : "",
-    p.address,
-    p.phone,
-  ].filter(Boolean);
-  const card = document.createElement("div");
-  card.className = "place-card";
-  card.innerHTML = `
-    <div class="place-name">${escHtml(p.name)}</div>
-    <div class="place-meta">${meta.map(m => `<span>${escHtml(m)}</span>`).join("")}</div>
-    ${p.needs_met && p.needs_met.length ? `<div class="place-needs">✓ ${escHtml(p.needs_met.join(", "))}</div>` : ""}
-    <div class="place-links">
-      ${p.website ? `<a class="place-osm" href="${escHtml(p.website)}" target="_blank" rel="noopener noreferrer">Web del local ↗</a>` : ""}
-      <a class="place-osm" href="${escHtml(p.osm_url)}" target="_blank" rel="noopener noreferrer">Ver en OpenStreetMap ↗</a>
-    </div>`;
-  return card;
-}
-
-function renderPlaces(listId, places, unavailable, emptyText, details) {
-  const list = document.getElementById(listId);
-  list.innerHTML = "";
-  if (places.length) {
-    places.forEach(p => list.appendChild(placeCard(p, details(p))));
-  } else {
-    list.innerHTML = unavailable ? SERVICE_DOWN_HTML : `<p class="no-results">${emptyText}</p>`;
-  }
-}
-
-/* Presupuesto */
-function renderBudget(data) {
-  const rawPct = data.budget > 0 ? data.total_cost / data.budget : 1;
-  const colorClass = rawPct <= 0.8 ? "bar-green" : rawPct <= 1.0 ? "bar-yellow" : "bar-red";
-  const verdictClass = data.within_budget ? "verdict-ok" : "verdict-bad";
-  const verdictText = data.within_budget
-    ? `✓ Dentro del presupuesto (${(rawPct * 100).toFixed(0)} % utilizado)`
-    : `✗ Presupuesto excedido en €${fmtNum(data.total_cost - data.budget)} (${(rawPct * 100).toFixed(0)} %)`;
-
-  // Bar fill: show up to 100% of the visual bar; if over budget, clip at 100% and add overflow stripe
-  const barPct = Math.min(rawPct * 100, 100);
-  const overflowHtml = rawPct > 1
-    ? `<div class="budget-bar-overflow" title="${(rawPct * 100).toFixed(0)} % del presupuesto"></div>`
-    : "";
-
-  document.getElementById("budget-meter").innerHTML = `
-    <div class="budget-amounts">
-      <span>€0</span>
-      <span class="budget-total">Total estimado: €${fmtNum(data.total_cost)}</span>
-      <span>€${fmtNum(data.budget)}</span>
-    </div>
-    <div class="budget-bar-bg">
-      <div class="budget-bar-fill ${colorClass}" style="width: ${barPct}%"></div>
-      ${overflowHtml}
-    </div>
-    <div class="budget-breakdown">
-      <div class="breakdown-row"><span>Local (heurístico)</span><span>€${fmtNum(data.venue_cost)}</span></div>
-      <div class="breakdown-row"><span>Catering (€/cubierto × invitados)</span><span>€${fmtNum(data.catering_cost)}</span></div>
-      <div class="breakdown-row"><span>Contingencia (10 %)</span><span>€${fmtNum(Math.round(data.total_cost - data.venue_cost - data.catering_cost))}</span></div>
-      <div class="breakdown-row breakdown-total"><span>Total estimado</span><span>€${fmtNum(data.total_cost)}</span></div>
-      <div class="breakdown-row"><span style="color:var(--ink-soft)">Presupuesto disponible</span><span>€${fmtNum(data.budget)}</span></div>
-    </div>
-    <div class="budget-verdict ${verdictClass}">${verdictText}</div>`;
-}
-
-/* Programa e invitación: `source` indica si los escribió el modelo o una plantilla */
-function renderText(id, text, source, emptyText) {
-  document.getElementById(`${id}-content`).textContent = text || emptyText;
-  document.getElementById(`${id}-sub`).textContent = source === "llm"
-    ? "Redactado por el modelo local"
-    : "Plantilla general: revísala antes de usarla";
-}
-
 /* Validación */
 function renderValidation(v) {
   if (!v || !v.status) return;
@@ -421,8 +315,11 @@ function renderValidation(v) {
 
 /* Warnings */
 function renderWarnings(warnings) {
-  if (!warnings || warnings.length === 0) return;
   const box = document.getElementById("warnings-box");
+  if (!warnings?.length) {
+    document.getElementById("warnings-content").innerHTML = "";
+    return;
+  }
   box.style.display = "";
   document.getElementById("warnings-content").innerHTML =
     warnings.map(w => `<p>⚠ ${escHtml(w)}</p>`).join("");
@@ -437,13 +334,25 @@ function resetUI() {
   document.getElementById("results-wrapper").style.display = "none";
   document.getElementById("warnings-box").style.display = "none";
   document.getElementById("orch-pulse").style.animationPlayState = "running";
-  if (leafletMap) { leafletMap.remove(); leafletMap = null; }
 }
 
 function setLoading(on) {
   const btn = document.getElementById("plan-btn");
   btn.disabled = on;
   btn.classList.toggle("loading", on);
+}
+
+/* Tras una búsqueda fallida. Si venía de la ficha, el error se muestra junto a ella */
+function showPreviousPlan(fromBriefForm) {
+  document.getElementById("results-wrapper").style.display = "";
+  if (document.getElementById("warnings-content").innerHTML) {
+    document.getElementById("warnings-box").style.display = "";
+  }
+  if (!fromBriefForm) return;
+  const message = document.getElementById("error-box").textContent;
+  clearError();
+  setPlanStatus(message, true);
+  document.getElementById("brief-card").scrollIntoView({ block: "start" });
 }
 
 function stopPulse() {
@@ -476,6 +385,10 @@ function clearError() {
 async function showHttpError(response) {
   if (response.status === 422) {
     const body = await response.json().catch(() => ({}));
+    if (body.detail?.message) {
+      showGlobalError(body.detail.message);
+      return;
+    }
     const field = body.detail?.[0]?.loc?.at(-1);
     const names = { brief: "la descripción", city: "la zona" };
     if (field === "date") {
@@ -506,7 +419,7 @@ function escHtml(str) {
    COPY TO CLIPBOARD
    ============================================================ */
 async function copyText(elementId, btn) {
-  const text = document.getElementById(elementId).textContent;
+  const text = document.getElementById(elementId).value;
   try {
     await navigator.clipboard.writeText(text);
     btn.textContent = "✓ Copiado";

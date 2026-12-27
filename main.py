@@ -18,12 +18,16 @@ from datetime import date as Date
 from pathlib import Path
 
 from dotenv import load_dotenv
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-load_dotenv()  # Carga .env si existe
+load_dotenv()  # Carga .env si existe; debe ir antes de importar los módulos que leen el entorno
+
+import editing  # noqa: E402
+from orchestrator import Orchestrator  # noqa: E402
+from parsing import BriefError  # noqa: E402
 
 _LOG_DIR = Path(__file__).parent / "logs"
 _LOG_DIR.mkdir(exist_ok=True)
@@ -63,6 +67,7 @@ class PlanRequest(BaseModel):
     brief: str = Field(..., min_length=1, max_length=2000)
     city: str | None = Field(default=None, max_length=100)
     date: Date | None = None
+    details: editing.BriefData | None = None  # ficha editada: sustituye al análisis del texto
 
     @field_validator("brief")
     @classmethod
@@ -91,14 +96,14 @@ async def plan_event(req: PlanRequest):
 
     El cliente JS itera el ReadableStream y actualiza la UI por cada evento.
     """
-    from orchestrator import Orchestrator
-
     orchestrator = Orchestrator()
+    details = _or_422(req.details.to_brief) if req.details else None
 
     async def event_stream():
         # El orquestador limita el tiempo de cada paso y siempre termina
         try:
-            async for step in orchestrator.run(req.brief.strip(), city=req.city, date=req.date):
+            async for step in orchestrator.run(
+                    req.brief.strip(), city=req.city, date=req.date, brief=details):
                 yield f"data: {json.dumps(step, ensure_ascii=False)}\n\n"
         except Exception as exc:
             logger.exception("Error catastrófico en el orquestador")
@@ -121,6 +126,35 @@ async def plan_event(req: PlanRequest):
             "X-Accel-Buffering": "no",  # Deshabilita buffering en nginx/proxies
         },
     )
+
+
+def _or_422(build):
+    """Ejecuta `build` y convierte un dato incorrecto en una respuesta 422 legible."""
+    try:
+        return build()
+    except BriefError as exc:
+        raise HTTPException(422, {"message": str(exc), "field": exc.field}) from None
+
+
+# ---------------------------------------------------------------------------
+# Edición del plan (sin estado en el servidor)
+# ---------------------------------------------------------------------------
+
+@app.get("/options")
+async def get_options():
+    return editing.options()
+
+
+@app.post("/plan/update")
+async def update_plan(req: editing.UpdateRequest):
+    _or_422(req.brief.to_brief)
+    return await editing.update_plan(req)
+
+
+@app.post("/plan/text")
+async def regenerate_text(req: editing.TextRequest):
+    _or_422(req.brief.to_brief)
+    return await editing.regenerate_text(req)
 
 
 # ---------------------------------------------------------------------------

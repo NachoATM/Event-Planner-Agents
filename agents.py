@@ -27,8 +27,8 @@ UNKNOWN_DATE = "fecha por determinar"
 
 
 def eur(amount: float) -> str:
-    """Importe con separador de miles español: 1540 → '€1.540'."""
-    return "€" + f"{amount:,.0f}".replace(",", ".")
+    """Importe en formato español: 1540 → '1.540 €' (con espacio de no separación)."""
+    return f"{amount:,.0f}".replace(",", ".") + "\u00a0€"
 
 
 # ---------------------------------------------------------------------------
@@ -51,6 +51,21 @@ class EventBrief:
 
 
 @dataclass
+class Price:
+    amount: float
+    per_person: bool = True
+
+    def total(self, guests: int) -> float:
+        return round(self.amount * (guests if self.per_person else 1), 2)
+
+
+@dataclass
+class Extra(Price):
+    """Concepto añadido por el usuario: música, flores, transporte…"""
+    label: str = ""
+
+
+@dataclass
 class EventState:
     """
     Estado compartido del pipeline. El orquestador lo pasa de agente en agente;
@@ -70,7 +85,15 @@ class EventState:
     restaurants_unavailable: bool = False
     catering_cost: float = 0.0
 
+    # Decisiones del usuario al editar el plan
+    caterer: dict | None = None
+    venue_price: Price | None = None  # None → tarifa estimada
+    catering_price: Price | None = None
+    extras: list[Extra] = field(default_factory=list)
+    contingency_pct: float = 10.0  # margen para imprevistos
+
     # Sección CostAgent
+    costs: dict = field(default_factory=dict)  # desglose por concepto
     total_cost: float = 0.0
     within_budget: bool = True
 
@@ -119,7 +142,8 @@ def _describe(b: EventBrief) -> str:
     return (
         f"{events.event_type(b.event_type).label}"
         + (f" (requisitos: {needs})" if needs else "")
-        + f'. Petición original del cliente: "{b.raw_text}"'
+        + f'. Petición original del cliente: "{b.raw_text}" '
+        "(si contradice los datos siguientes, valen los datos)"
     )
 
 
@@ -145,12 +169,10 @@ class VenueAgent(BaseAgent):
     name = "venue"
     description = "Busca locales para eventos en OpenStreetMap"
 
-    # Heurístico de coste cuando el local no tiene tarifa publicada: €/persona
-    _COST_PER_PERSON = 35.0
+    # Heurístico de coste mientras el usuario no indique la tarifa real: €/persona
+    COST_PER_PERSON = 35.0
 
     async def run(self, state: EventState) -> EventState:
-        # Coste estimado (heurístico declarado como tal, no inventado)
-        state.venue_cost = round(self._COST_PER_PERSON * state.brief.guests, 2)
         try:
             state.venues = await places.search_event_venues(
                 state.lat, state.lon, state.brief.event_type, state.brief.needs)
@@ -166,12 +188,10 @@ class VenueAgent(BaseAgent):
             )
             logger.warning("VenueAgent: sin resultados OSM para (%.4f, %.4f)", state.lat, state.lon)
 
-        logger.info("VenueAgent: %d locales, coste estimado €%.0f",
-                    len(state.venues), state.venue_cost)
+        logger.info("VenueAgent: %d locales", len(state.venues))
         return state
 
     def fallback(self, state: EventState) -> None:
-        state.venue_cost = round(self._COST_PER_PERSON * state.brief.guests, 2)
         state.venues_unavailable = True
         state.warnings.append(
             "El servicio de OpenStreetMap no responde, así que no se han podido "
@@ -218,8 +238,6 @@ class CateringAgent(BaseAgent):
         return cls._CPP_BY_STYLE.get(events.plain(style), cls._DEFAULT_CPP)
 
     async def run(self, state: EventState) -> EventState:
-        cpp = self.cost_per_person(state.brief.style)
-        state.catering_cost = round(cpp * state.brief.guests, 2)
         try:
             state.restaurants = await places.search_restaurants(
                 state.lat, state.lon, state.brief.needs)
@@ -233,15 +251,10 @@ class CateringAgent(BaseAgent):
                 "El coste del catering es una estimación por estilo."
             )
 
-        logger.info(
-            "CateringAgent: %d restaurantes, €%.0f/cub × %d = €%.0f",
-            len(state.restaurants), cpp, state.brief.guests, state.catering_cost,
-        )
+        logger.info("CateringAgent: %d opciones", len(state.restaurants))
         return state
 
     def fallback(self, state: EventState) -> None:
-        cpp = self.cost_per_person(state.brief.style)
-        state.catering_cost = round(cpp * state.brief.guests, 2)
         state.restaurants_unavailable = True
         state.warnings.append(
             "El servicio de OpenStreetMap no responde, así que no se han podido "
@@ -261,23 +274,41 @@ class CostAgent(BaseAgent):
 
     # GUARDARRAÍL PRESUPUESTARIO: si el total supera el presupuesto, se marca
     within_budget=False. El CriticAgent usa este flag para avisar y proponer ajustes.
-    Un margen de contingencia del 10 % se añade siempre para imprevistos.
+    Usa el precio que indique el usuario y, si no lo hay, una tarifa estimada por
+    persona. Añade los conceptos extra y un margen para imprevistos.
     """
     name = "cost"
     description = "Calcula costes totales y verifica el presupuesto"
 
-    CONTINGENCY = 0.10  # 10 % de margen para imprevistos
-
     async def run(self, state: EventState) -> EventState:
-        subtotal = state.venue_cost + state.catering_cost
-        contingency = round(subtotal * self.CONTINGENCY, 2)
+        guests = state.brief.guests
+        venue = state.venue_price or Price(VenueAgent.COST_PER_PERSON)
+        catering = state.catering_price or Price(CateringAgent.cost_per_person(state.brief.style))
+        prices = [venue, catering, *state.extras]
+
+        def line(price: Price, **more) -> dict:
+            return {"amount": price.amount, "per_person": price.per_person,
+                    "total": price.total(guests), **more}
+
+        state.venue_cost = venue.total(guests)
+        state.catering_cost = catering.total(guests)
+        subtotal = sum(price.total(guests) for price in prices)
+        contingency = round(subtotal * state.contingency_pct / 100, 2)
         state.total_cost = round(subtotal + contingency, 2)
         state.within_budget = state.total_cost <= state.brief.budget
+        state.costs = {
+            "venue": line(venue, estimated=state.venue_price is None),
+            "catering": line(catering, estimated=state.catering_price is None),
+            "extras": [line(extra, label=extra.label) for extra in state.extras],
+            "contingency_pct": state.contingency_pct,
+            "contingency": contingency,
+            # Lo que cuesta cada invitado de más o de menos
+            "per_guest": sum(p.amount for p in prices if p.per_person) * (1 + state.contingency_pct / 100),
+        }
 
         logger.info(
-            "CostAgent: local=€%.0f catering=€%.0f contingencia=€%.0f "
-            "total=€%.0f presupuesto=€%.0f ok=%s",
-            state.venue_cost, state.catering_cost, contingency,
+            "CostAgent: local=%.0f catering=%.0f extras=%d total=%.0f presupuesto=%.0f ok=%s",
+            state.venue_cost, state.catering_cost, len(state.extras),
             state.total_cost, state.brief.budget, state.within_budget,
         )
         return state
@@ -450,20 +481,19 @@ class CriticAgent:
                 f"El coste estimado ({eur(state.total_cost)}) supera el presupuesto "
                 f"({eur(state.brief.budget)}) en {eur(overrun)}{pct}."
             )
-            # Sugerencias con el ahorro calculado con el mismo modelo que CostAgent:
-            # local y catering son costes por persona, más la contingencia.
+            # Ahorros calculados con el mismo desglose que CostAgent
             guests = state.brief.guests
-            if guests > 30:
-                fewer = int(guests * 0.8)
-                saving = state.total_cost * (guests - fewer) / guests
+            fewer = int(guests * 0.8)
+            saving = state.costs["per_guest"] * (guests - fewer)
+            if guests > 30 and saving > 0:
                 suggestions.append(
                     f"Reducir la lista de {guests} a {fewer} invitados "
                     f"ahorraría unos {eur(saving)}."
                 )
-            casual_cpp = CateringAgent.cost_per_person("casual")
-            cpp_saving = CateringAgent.cost_per_person(state.brief.style) - casual_cpp
-            if cpp_saving > 0:
-                saving = cpp_saving * guests * (1 + CostAgent.CONTINGENCY)
+            catering = state.costs["catering"]
+            cpp_saving = catering["amount"] - CateringAgent.cost_per_person("casual")
+            if catering["estimated"] and cpp_saving > 0:
+                saving = cpp_saving * guests * (1 + state.contingency_pct / 100)
                 suggestions.append(
                     f"Un catering de estilo casual ahorraría unos {eur(saving)}."
                 )
@@ -478,8 +508,8 @@ class CriticAgent:
                 capacity = int(venue.get("capacity"))
             except (TypeError, ValueError):
                 pending.append(
-                    f"El aforo de «{venue['name']}»: OpenStreetMap no lo indica y "
-                    f"necesitas espacio para {state.brief.guests} personas."
+                    f"El aforo de «{venue['name']}»: necesitas espacio para "
+                    f"{state.brief.guests} personas."
                 )
             else:
                 if capacity < state.brief.guests:
@@ -488,12 +518,14 @@ class CriticAgent:
                         f"para {capacity} personas, pero hay {state.brief.guests} invitados."
                     )
                     suggestions.append("Busca un local con mayor aforo.")
-            pending.append(f"La disponibilidad y el precio real de «{venue['name']}».")
+            if state.venue_price:
+                pending.append(f"La disponibilidad de «{venue['name']}».")
+            else:
+                pending.append(f"La disponibilidad y el precio real de «{venue['name']}».")
             for need in state.brief.needs:
                 if need not in events.CATERING_NEEDS and need not in venue.get("needs_met", ()):
                     pending.append(
-                        f"El requisito «{events.NEEDS[need].label}» en «{venue['name']}»: "
-                        "no consta en OpenStreetMap."
+                        f"El requisito «{events.NEEDS[need].label}» en «{venue['name']}»: no consta."
                     )
             if venue.get("kind") == "hotel":
                 pending.append(f"Si «{venue['name']}» acoge este tipo de eventos: es un hotel.")
@@ -505,20 +537,21 @@ class CriticAgent:
                 )
                 suggestions.append("Prueba con una ciudad mayor cercana.")
 
+        caterer = state.caterer or {}
+        caterer_name = f"«{caterer['name']}»" if caterer else "el catering"
         for need in state.brief.needs:
-            if need in events.CATERING_NEEDS and not any(
-                    need in r.get("needs_met", ()) for r in state.restaurants):
-                pending.append(f"Que el catering ofrezca {events.NEEDS[need].label}.")
+            if need in events.CATERING_NEEDS and need not in caterer.get("needs_met", ()):
+                pending.append(f"Que {caterer_name} ofrezca {events.NEEDS[need].label}.")
+        if not state.catering_price:
+            pending.append("El precio del catering: es una estimación por estilo.")
 
         # ── COMPLETITUD ─────────────────────────────────────────────────────
         if state.venues_unavailable:
             issues.append("No se han podido buscar locales: OpenStreetMap no responde.")
             suggestions.append("Vuelve a generar el plan en unos minutos.")
         elif not state.venues:
-            issues.append("No se encontraron locales reales en OSM — el plan está incompleto.")
-            suggestions.append(
-                "Prueba con otra zona cercana o amplía el radio en SEARCH_RADIUS_METERS."
-            )
+            issues.append("El plan aún no tiene local.")
+            suggestions.append("Escribe uno que conozcas o prueba con una ciudad cercana.")
         if not state.agenda.strip():
             issues.append("El programa del evento no fue generado.")
         if not state.invitation.strip():

@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 import events
 import orchestrator
 import parsing
-from agents import UNKNOWN_DATE, CateringAgent, CostAgent, CriticAgent, EventBrief, EventState
+from agents import UNKNOWN_DATE, CostAgent, CriticAgent, EventBrief, EventState
 from orchestrator import Orchestrator
 from parsing import BriefError, parse_brief
 from services import geocoding, places
@@ -294,8 +294,6 @@ class Critic(unittest.IsolatedAsyncioTestCase):
         state = EventState(
             brief=EventBrief(city="X", guests=guests, budget=budget, style=style),
             agenda="x", invitation="x", **{"venues": [VENUE], **state_kwargs})
-        state.venue_cost = 35 * guests
-        state.catering_cost = CateringAgent.cost_per_person(style) * guests
         await CostAgent().run(state)
         await CriticAgent().run(state)
         return state
@@ -304,10 +302,10 @@ class Critic(unittest.IsolatedAsyncioTestCase):
         state = await self.validate(guests=80)
         fewer = await self.validate(guests=64)
         self.assertEqual(state.total_cost - fewer.total_cost, 1408)
-        self.assertIn("€1.408", state.validation["suggestions"][0])
+        self.assertIn("1.408", state.validation["suggestions"][0])
         casual = await self.validate(style="casual")
         self.assertEqual(state.total_cost - casual.total_cost, 880)
-        self.assertIn("€880", state.validation["suggestions"][1])
+        self.assertIn("880", state.validation["suggestions"][1])
 
     async def test_casual_is_not_suggested_to_casual(self):
         state = await self.validate(style="casual", budget=100)
@@ -501,8 +499,8 @@ class Api(unittest.TestCase):
     def test_page_only_loads_local_assets(self):
         page = self.client.get("/").text
         self.assertNotRegex(page, r'(?:src|href)="https?://')
-        for path in ("app.css", "app.js", "vendor/leaflet/leaflet.js", "vendor/leaflet/leaflet.css",
-                     "vendor/fonts/inter.woff2"):
+        for path in ("app.css", "app.js", "edit.js", "proposal.js",
+                     "vendor/leaflet/leaflet.js", "vendor/leaflet/leaflet.css", "vendor/fonts/inter.woff2"):
             self.assertIn(self.client.get(f"/static/{path}").status_code, (200,), path)
 
     def test_invalid_requests(self):
@@ -516,6 +514,109 @@ class Api(unittest.TestCase):
         with llm_returns(""):
             response = self.client.post("/plan", json={"brief": "Boda", "city": "", "date": ""})
         self.assertIn('"field": "city"', response.text)
+
+    def test_edited_brief_replaces_text_analysis(self):
+        search = AsyncMock(return_value=[VENUE])
+        with llm_returns(""), \
+                patch("services.geocoding.geocode_city", AsyncMock(return_value=(39.4, -0.3))), \
+                patch("services.places.search_event_venues", search), \
+                patch("services.places.search_restaurants", AsyncMock(return_value=[])):
+            response = self.client.post("/plan", json={
+                "brief": "Boda en Valencia, 80 personas", "details": BRIEF | {"needs": ["exterior"]}})
+        plan = json.loads(response.text.strip().split("data: ")[-1])["data"]
+        self.assertEqual((plan["brief"]["event_type"], plan["brief"]["guests"]), ("cena", 50))
+        self.assertEqual(plan["brief"]["assumed"], [])
+        self.assertIn("exterior", search.await_args.args[3])
+
+    def test_options_are_valid_brief_values(self):
+        options = self.client.get("/options").json()
+        for key in options["event_types"]:
+            response = self.client.post("/plan/update", json={
+                "brief": BRIEF | {"event_type": key, "needs": list(options["needs"])}})
+            self.assertEqual(response.status_code, 200, key)
+
+
+BRIEF = {"event_type": "cena", "city": "Valencia", "guests": 50, "budget": 6000,
+         "date": "", "style": "elegante", "needs": [], "raw_text": "Cena"}
+
+
+class Editing(unittest.TestCase):
+    """Recálculo y textos de un plan ya generado."""
+
+    @classmethod
+    def setUpClass(cls):
+        from main import app
+        cls.client = TestClient(app)
+
+    def setUp(self):
+        fixed = patch.object(parsing, "date", Today)
+        fixed.start()
+        self.addCleanup(fixed.stop)
+
+    def update(self, brief=None, status=200, **data):
+        response = self.client.post("/plan/update", json={"brief": BRIEF | (brief or {}), **data})
+        self.assertEqual(response.status_code, status, response.text)
+        return response.json()
+
+    def test_real_prices_replace_estimates(self):
+        estimated = self.update(venue=VENUE)["costs"]
+        self.assertTrue(estimated["venue"]["estimated"] and estimated["catering"]["estimated"])
+        plan = self.update(
+            venue=VENUE,
+            venue_price={"amount": 1200, "per_person": False},
+            catering_price={"amount": 42.5, "per_person": True},
+            extras=[{"label": "DJ", "amount": 400, "per_person": False},
+                    {"label": "Bus", "amount": 5, "per_person": True}],
+            contingency_pct=10)
+        self.assertEqual(plan["costs"]["venue"]["total"], 1200)
+        self.assertEqual(plan["costs"]["catering"]["total"], 2125)
+        self.assertEqual([e["total"] for e in plan["costs"]["extras"]], [400, 250])
+        self.assertAlmostEqual(plan["costs"]["contingency"], 397.5)
+        self.assertAlmostEqual(plan["total_cost"], 4372.5)
+        self.assertTrue(plan["within_budget"])
+        self.assertNotIn("precio", " ".join(plan["validation"]["pending"]))
+
+    def test_savings_ignore_fixed_costs(self):
+        """Quitar invitados no abarata lo que se paga en total."""
+        plan = self.update(venue_price={"amount": 9000, "per_person": False},
+                           catering_price={"amount": 20, "per_person": True}, contingency_pct=0)
+        self.assertIn("200", plan["validation"]["suggestions"][0])  # 10 invitados × 20 €
+        self.assertNotIn("casual", " ".join(plan["validation"]["suggestions"]))
+
+    def test_chosen_places_reach_texts_and_validation(self):
+        own = {"name": "Finca de Ana", "custom": True}
+        plan = self.update({"needs": ["vegetariano"]}, venue=own,
+                           caterer={"name": "Sabor", "needs_met": []})
+        for text in plan["templates"].values():
+            self.assertIn("Finca de Ana", text)
+        self.assertIn("«Sabor»", " ".join(plan["validation"]["pending"]))
+        self.assertIn("aún no tiene local", " ".join(self.update()["validation"]["issues"]))
+
+    def test_date_is_free_text_but_not_past(self):
+        for text, expected in {"": UNKNOWN_DATE, "20/09/2027": "20 de septiembre de 2027",
+                               "Mayo de 2027": "mayo de 2027"}.items():
+            self.assertEqual(self.update({"date": text})["date"].lower(), expected)
+        for text in ("20/09/2020", "31/02/2027"):
+            self.assertEqual(self.update({"date": text}, status=422)["detail"]["field"], "date")
+
+    def test_invalid_values_name_the_field(self):
+        price = {"amount": -1, "per_person": True}
+        for brief, data, field in (({"guests": 0}, {}, "guests"), ({"city": " "}, {}, "city"),
+                                   ({"event_type": "x"}, {}, "event_type"),
+                                   ({}, {"venue_price": price}, "amount"),
+                                   ({}, {"contingency_pct": 101}, "contingency_pct")):
+            detail = self.update(brief, status=422, **data)["detail"]
+            self.assertEqual(detail[0]["loc"][-1], field)
+
+    def test_regenerate_one_text(self):
+        body = {"brief": BRIEF, "venue": VENUE, "kind": "invitation"}
+        with llm_returns("**Os esperamos**"):
+            self.assertEqual(self.client.post("/plan/text", json=body).json(),
+                             {"text": "Os esperamos", "source": "llm"})
+        with llm_returns(""):
+            result = self.client.post("/plan/text", json=body).json()
+        self.assertEqual(result["source"], "template")
+        self.assertIn("Sala Azul", result["text"])
 
 
 if __name__ == "__main__":

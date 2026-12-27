@@ -206,6 +206,14 @@ def _find_date(text: str) -> str | None:
     return _date_text(day, month, today.year + this_year_passed)
 
 
+def normalize_date(text: str) -> str:
+    """Fecha escrita por el usuario al editar: "2027-09-20", "20/09/2027", "mayo", "Navidad"…"""
+    text = text.strip()
+    if m := re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})", text):
+        text = f"{m.group(3)}/{m.group(2)}/{m.group(1)}"
+    return _find_date(text) or text or UNKNOWN_DATE
+
+
 # ---------------------------------------------------------------------------
 # Extracción con LLM
 # ---------------------------------------------------------------------------

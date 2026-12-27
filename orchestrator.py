@@ -21,6 +21,7 @@ import logging
 import os
 import time
 from collections.abc import AsyncGenerator
+from dataclasses import asdict
 from datetime import date as Date
 
 from agents import (
@@ -35,7 +36,7 @@ from agents import (
     VenueAgent,
     eur,
 )
-from events import NEEDS, event_type
+from events import event_type
 from parsing import BriefError, parse_brief
 from services import geocoding
 
@@ -52,25 +53,15 @@ _SEARCH_LIMIT = 25
 # ---------------------------------------------------------------------------
 
 def _brief_dict(b: EventBrief) -> dict:
-    return {
-        "city": b.city, "guests": b.guests, "budget": b.budget,
-        "date": b.date, "style": b.style, "llm_used": b.llm_used,
-        "event_type": event_type(b.event_type).label,
-        "needs": [NEEDS[n].label for n in b.needs],
-        "assumed": b.assumed,
-    }
-
-
-def _with_need_labels(place: dict) -> dict:
-    return {**place, "needs_met": [NEEDS[n].label for n in place.get("needs_met", ())]}
+    return asdict(b)
 
 
 def _agent_data(name: str, state: EventState) -> dict:
     """Resumen compacto por agente para los eventos de la timeline."""
     if name == "venue":
-        return {"count": len(state.venues), "cost": state.venue_cost}
+        return {"count": len(state.venues)}
     if name == "catering":
-        return {"count": len(state.restaurants), "cost": state.catering_cost}
+        return {"count": len(state.restaurants)}
     if name == "cost":
         return {
             "venue_cost": state.venue_cost,
@@ -91,14 +82,12 @@ def _full_state(state: EventState) -> dict:
     return {
         "brief": _brief_dict(state.brief),
         "coords": {"lat": state.lat, "lon": state.lon},
-        "venues": [_with_need_labels(v) for v in state.venues],
+        "venues": state.venues,
         "venues_unavailable": state.venues_unavailable,
-        "venue_cost": state.venue_cost,
-        "restaurants": [_with_need_labels(r) for r in state.restaurants],
+        "restaurants": state.restaurants,
         "restaurants_unavailable": state.restaurants_unavailable,
-        "catering_cost": state.catering_cost,
+        "costs": state.costs,
         "total_cost": state.total_cost,
-        "budget": state.brief.budget,
         "within_budget": state.within_budget,
         "agenda": state.agenda,
         "agenda_source": state.agenda_source,
@@ -160,10 +149,12 @@ class Orchestrator:
         *,
         city: str | None = None,
         date: Date | None = None,
+        brief: EventBrief | None = None,
     ) -> AsyncGenerator[dict, None]:
         """
         Async generator. Emite un dict por cada paso del pipeline.
         El frontend consume estos eventos para animar la orquestación.
+        Con `brief` (ficha ya confirmada por el usuario) no se analiza el texto.
         """
         deadline = time.monotonic() + PIPELINE_TIMEOUT
 
@@ -173,7 +164,7 @@ class Orchestrator:
         # ── 1. Parsing del brief ─────────────────────────────────────────────
         yield _step("parser", "running", {}, "Analizando brief (LLM + regex)…")
         try:
-            brief = await parse_brief(
+            brief = brief or await parse_brief(
                 raw_text, city_override=city, date_override=date,
                 llm_timeout=min(_PARSER_LIMIT, PIPELINE_TIMEOUT / 4),
             )
@@ -184,7 +175,6 @@ class Orchestrator:
             f"{event_type(brief.event_type).label.capitalize()} · "
             f"{brief.city or 'zona sin identificar'} · {brief.guests} inv. · "
             f"{eur(brief.budget)} · {brief.date} · estilo {brief.style}"
-            + (" · [LLM ✓]" if brief.llm_used else " · [regex fallback]")
         )
         yield _step("parser", "done", _brief_dict(brief), parser_msg)
 
