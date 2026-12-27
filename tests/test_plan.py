@@ -642,7 +642,7 @@ class Api(unittest.TestCase):
     def test_page_only_loads_local_assets(self):
         page = self.client.get("/").text
         self.assertNotRegex(page, r'(?:src|href)="https?://')
-        for path in ("app.css", "app.js", "edit.js", "proposal.js", "rates.js",
+        for path in ("app.css", "app.js", "edit.js", "proposal.js", "rates.js", "plans.js",
                      "vendor/leaflet/leaflet.js", "vendor/leaflet/leaflet.css",
                      "vendor/fonts/libre-franklin.woff2", "icon.svg"):
             self.assertIn(self.client.get(f"/static/{path}").status_code, (200,), path)

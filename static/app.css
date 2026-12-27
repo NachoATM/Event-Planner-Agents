@@ -79,6 +79,10 @@ textarea { resize: vertical; }
 .app-bar { border-bottom: 1px solid var(--line); }
 .app-bar .wrap { align-items: center; display: flex; justify-content: space-between; min-height: 3.75rem; }
 .app-actions { display: flex; gap: .5rem; }
+.nav-btn { background: none; border: none; border-bottom: 2px solid transparent; font-weight: 500; min-height: var(--control); padding: 0 .6rem; }
+.nav-btn:hover { color: var(--green); }
+.nav-btn[aria-current] { border-color: var(--green); color: var(--green); }
+.nav-btn + .btn { margin-left: .5rem; }
 .app-name { align-items: center; color: var(--green); display: flex; font-size: 1.0625rem; font-weight: 700; gap: .6rem; letter-spacing: -.01em; }
 .mark { fill: currentColor; height: 1.75rem; width: 1.75rem; }
 .app-footer { border-top: 1px solid var(--line); color: var(--text-2); font-size: var(--small); padding: .75rem 0; }
@@ -86,7 +90,8 @@ textarea { resize: vertical; }
 [data-view="form"] :is(#results-wrapper, #new-plan-btn, .app-footer),
 [data-view="busy"] :is(#results-wrapper, #input-section, .app-actions, .app-footer),
 [data-view="plan"] .start,
-[data-view="rates"] :is(.start, #results-wrapper, #rates-btn, #new-plan-btn, .app-footer),
+:is([data-view="plans"], [data-view="rates"]) :is(.start, #results-wrapper, .app-footer),
+[data-view]:not([data-view="plans"]) .plans,
 [data-view]:not([data-view="rates"]) .rates,
 .proposal-mode :is(main, .app-actions, .app-footer) { display: none; }
 
@@ -216,12 +221,22 @@ main { display: flex; flex-direction: column; }
 .text-content { line-height: 1.6; min-height: 8rem; padding: .75rem .9rem; }
 .text-part .note { margin-top: .4rem; }
 
-/* ── Mis tarifas ───────────────────────────────────────────────────── */
-.rates { padding-bottom: 3rem; padding-top: 2rem; }
-.rates section { border-top: 1px solid var(--line); margin-top: 1.5rem; padding-top: 1.5rem; }
-.rates-head { align-items: start; display: grid; gap: .5rem 1rem; grid-template-columns: 1fr auto; }
-.rates-head .note { grid-column: 1 / -1; }
-#rates-status { color: var(--green); font-weight: 500; }
+/* ── Paneles: mis planes y mis tarifas ─────────────────────────────── */
+.panel { padding-bottom: 3rem; padding-top: 2rem; }
+.panel section { border-top: 1px solid var(--line); margin-top: 1.5rem; padding-top: 1.5rem; }
+.panel-head { align-items: start; display: grid; gap: .5rem 1rem; grid-template-columns: 1fr auto; }
+.panel-head .note { grid-column: 1 / -1; }
+.panel-status { color: var(--green); font-weight: 500; }
+.panel-head + section[aria-labelledby="plans-title"] { padding-top: 0; }
+.panel .no-results { border: none; }
+.saved-plans { list-style: none; }
+.saved-plan { align-items: baseline; border-top: 1px solid var(--line); display: grid; gap: .1rem 1.5rem; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) 6rem 11rem 3rem; padding: .85rem 0; }
+.saved-plan:first-child { border-top: none; }
+.saved-plan-name { background: none; border: none; color: var(--green); font-size: 1.0625rem; font-weight: 600; overflow-wrap: anywhere; text-align: left; }
+.saved-plan-name:hover { text-decoration: underline; }
+.saved-plan-total { font-variant-numeric: tabular-nums; font-weight: 600; text-align: right; }
+.saved-plan-date { color: var(--text-2); font-size: var(--small); }
+.backup { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: .5rem; }
 .usual { display: flex; flex-wrap: wrap; gap: 1rem 2.5rem; }
 .usual label { font-size: .875rem; }
 .usual-price { display: grid; gap: .5rem; grid-template-columns: 7rem 8.5rem; }
@@ -302,6 +317,10 @@ main { display: flex; flex-direction: column; }
   .form-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .start { grid-template-columns: minmax(0, 1fr); }
   .rate-head { display: none; }
+  .saved-plan { grid-template-columns: minmax(0, 1fr) auto; }
+  .saved-plan-total { grid-column: 2; grid-row: 1; }
+  .saved-plan-facts { grid-column: 1 / -1; }
+  .saved-plan .text-btn { justify-self: end; }
   .rate-row { grid-template-columns: 9rem 8.5rem minmax(0, 1fr) minmax(0, 1fr); padding: .8rem 0; }
   .rate-row > :nth-child(2) { grid-column: span 2; }
   .start-work { justify-self: start; max-width: 46rem; padding: 2rem 1.5rem; }
@@ -335,7 +354,8 @@ main { display: flex; flex-direction: column; }
   .pair, .sheet-places { grid-template-columns: minmax(0, 1fr); }
   .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .facts { gap: .3rem 1.5rem; }
-  .app-bar .btn { padding-inline: .7rem; }
+  .app-actions { gap: 0; }
+  .app-actions :is(.btn, .nav-btn) { font-size: .9375rem; padding-inline: .5rem; }
   .cost-actions :is(select, .btn) { width: 100%; }
   .cost-actions .text-btn { margin: 0; }
   .rate-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -356,8 +376,8 @@ main { display: flex; flex-direction: column; }
   .proposal-bar h1, .proposal-bar .note { width: 100%; }
 }
 @media (max-width: 480px) {
-  /* Con los dos botones no cabe el nombre: queda el símbolo */
-  [data-view="plan"] .app-name span { clip-path: inset(50%); height: 1px; overflow: hidden; position: absolute; width: 1px; }
+  /* Con la navegación no cabe el nombre: queda el símbolo */
+  .app-name span { clip-path: inset(50%); height: 1px; overflow: hidden; position: absolute; width: 1px; }
 }
 @page { size: A4; margin: 18mm 16mm; }
 @media print {

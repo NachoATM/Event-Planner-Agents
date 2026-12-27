@@ -25,12 +25,40 @@ let leafletMap = null;
 let markerLayer = null;
 
 /* ============================================================
-   VISTAS: "form" (descripción), "busy" (preparando), "plan" y "rates"
+   VISTAS: "form" (descripción), "busy" (preparando), "plan",
+   y los paneles "plans" (mis planes) y "rates" (mis tarifas)
    ============================================================ */
 function setView(view) {
   document.body.dataset.view = view;
   document.getElementById("back-to-plan").hidden = !plan;
+  for (const panel of ["plans", "rates"]) {
+    const button = document.getElementById(`${panel}-btn`);
+    if (view === panel) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  }
   if (view === "plan") onPlanShown();
+}
+
+let viewBehindPanel = "form";
+
+/* Los paneles se abren sobre el inicio o el plan, y al cerrarlos se vuelve allí */
+function openPanel(view) {
+  const current = document.body.dataset.view;
+  if (current === "form" || current === "plan") viewBehindPanel = current;
+  setView(view);
+  document.querySelectorAll(".panel-back").forEach(btn => {
+    btn.textContent = viewBehindPanel === "plan" && plan ? "Volver al plan" : "Volver al inicio";
+  });
+  scrollTo(0, 0);
+  document.getElementById(`${view}-title`).focus();
+}
+
+function closePanel() {
+  if (viewBehindPanel !== "plan" || !plan) { openForm(); return; }
+  renderSavedServices();  // pueden haber cambiado las tarifas
+  setView("plan");
+  scrollTo(0, 0);
+  document.getElementById("plan-title").focus({ preventScroll: true });
 }
 
 function openForm() {
@@ -74,7 +102,7 @@ function fillExample() {
 async function startPlan(details = null) {
   const briefText = details ? details.raw_text : document.getElementById("brief").value.trim();
   if (document.getElementById("plan-btn").disabled) return;  // ya hay un plan en marcha
-  if (!details && plan?.touched && !confirm("Se creará un plan nuevo y se perderán tus cambios. ¿Continuar?")) return;
+  if (!details && plan && !planSaved && !confirm("El plan abierto no se ha podido guardar y se perderá. ¿Continuar?")) return;
   const city = document.getElementById("city").value.trim();
   const date = document.getElementById("event-date").value;
   clearError();
@@ -86,6 +114,7 @@ async function startPlan(details = null) {
   const before = plan;
   startProgress();
   setLoading(true);
+  await flushUpdate();  // el plan abierto queda guardado con su último cambio
   let finished = false; // true al recibir "complete" o "error"
 
   try {
@@ -277,7 +306,6 @@ const capitalize = text => text.charAt(0).toUpperCase() + text.slice(1);
 function setLoading(on) {
   document.getElementById("plan-btn").disabled = on;
   document.getElementById("new-plan-btn").disabled = on;
-  document.getElementById("rates-btn").disabled = on;
 }
 
 /* El plan anterior, si lo hay, sigue disponible. Si la búsqueda venía de la ficha,

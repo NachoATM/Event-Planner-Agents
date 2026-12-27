@@ -12,7 +12,7 @@ Pasa del mensaje de un cliente a una propuesta con local, catering, programa, pr
 4. **Redacta el programa y la invitación**, con un modelo local o con plantillas.
 5. **Genera la propuesta en PDF** con tu nombre, tu logotipo y tus condiciones.
 
-Todo es editable y el total se recalcula al momento.
+Todo es editable, el total se recalcula al momento y cada plan queda guardado para seguir más tarde.
 
 ![Propuesta para el cliente, lista para guardar como PDF](docs/propuesta.png)
 
@@ -39,7 +39,7 @@ Abre <http://localhost:8000>.
 
 ## Tus tarifas
 
-En **Mis tarifas** guardas:
+En **Tarifas** guardas:
 
 - **Precios habituales** de local y catering, y tu margen para imprevistos.
 - **Proveedores**, con zona, precio y aforo. Aparecen en los planes de su zona.
@@ -47,11 +47,17 @@ En **Mis tarifas** guardas:
 
 También puedes guardar los precios que escribas en un plan. Cambiar las tarifas no altera el plan que tengas abierto.
 
+## Tus planes y la copia de seguridad
+
+En **Planes** están todos los que has preparado. Desde ahí puedes descargar un archivo con tus planes, tus tarifas y los datos de tu negocio, y recuperarlo en otro equipo o navegador. Al recuperarlo no se borra nada de lo que ya tengas; si un plan está en los dos sitios, se queda la versión más reciente.
+
+El archivo no va cifrado y contiene datos de tus clientes: guárdalo en un sitio seguro.
+
 ## Tus datos
 
 | Qué | Dónde está |
 | --- | --- |
-| Último plan, tarifas y datos de tu negocio | Solo en tu navegador. Si borras sus datos, se pierden. |
+| Planes, tarifas y datos de tu negocio | Solo en tu navegador. Si borras sus datos, se pierden: descarga una copia de vez en cuando. |
 | Zonas buscadas y locales públicos | En `data/`, para no repetir consultas. Se puede borrar. |
 | Registro técnico, que incluye zona, fecha, invitados y presupuesto | En `logs/`, en tu equipo. |
 
@@ -141,6 +147,6 @@ curl -N http://localhost:8000/plan -H "Content-Type: application/json" \
   -d '{"brief": "Boda de 80 personas, 15.000 €, estilo rústico", "city": "Valencia"}'
 ```
 
-## Licencia y créditos
+## Créditos
 
-Licencia MIT. Datos de lugares y mapas: © colaboradores de [OpenStreetMap](https://www.openstreetmap.org/copyright), bajo ODbL. Incluye [Leaflet](https://leafletjs.com) y la tipografía Libre Franklin, con sus licencias en `static/vendor/`.
+Datos de lugares y mapas: © colaboradores de [OpenStreetMap](https://www.openstreetmap.org/copyright), bajo ODbL. Incluye [Leaflet](https://leafletjs.com) y la tipografía Libre Franklin, con sus licencias en `static/vendor/`.

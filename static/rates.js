@@ -9,7 +9,6 @@ const MAX_PROVIDERS = 300;
 const ROLES = { venue: "Local", caterer: "Catering", service: "Otro servicio" };
 
 let rates = loadRates();
-let viewBeforeRates = "form";
 
 /* ── Datos ──────────────────────────────────────────────────── */
 
@@ -71,18 +70,8 @@ function catalogPayload() {
 /* ── Pantalla ───────────────────────────────────────────────── */
 
 function openRates() {
-  viewBeforeRates = document.body.dataset.view;
+  openPanel("rates");
   renderRates();
-  setView("rates");
-  scrollTo(0, 0);
-  byId("rates-title").focus();
-}
-
-function closeRates() {
-  renderSavedServices();
-  setView(viewBeforeRates);
-  scrollTo(0, 0);
-  byId("rates-btn").focus();
 }
 
 const modeOptions = perPerson => `
@@ -96,7 +85,6 @@ function renderRates() {
     byId(`rate-${key}-mode`).innerHTML = modeOptions(rate ? rate.per_person : true);
   }
   byId("rate-contingency").value = rates.contingency_pct;
-  byId("rates-back").textContent = viewBeforeRates === "plan" ? "Volver al plan" : "Volver al inicio";
   renderProviders();
 }
 

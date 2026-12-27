@@ -220,5 +220,3 @@ byId("proposal-form").addEventListener("input", e => {
 });
 byId("proposal-form").addEventListener("submit", e => { e.preventDefault(); window.print(); });
 byId("pr-logo").addEventListener("change", loadLogo);
-
-restorePlan();  // último plan guardado: necesita todo lo anterior ya cargado

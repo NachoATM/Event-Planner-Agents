@@ -15,10 +15,11 @@
 <header class="app-bar">
   <div class="wrap">
     <span class="app-name"><svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><circle cx="16" cy="16" r="7.4" fill="none" stroke="currentColor" stroke-width="2.2"/><rect x="11.75" y=".5" width="8.5" height="4.6" rx="1.6" transform="rotate(0 16 16)"/><rect x="11.75" y=".5" width="8.5" height="4.6" rx="1.6" transform="rotate(60 16 16)"/><rect x="11.75" y=".5" width="8.5" height="4.6" rx="1.6" transform="rotate(120 16 16)"/><rect x="11.75" y=".5" width="8.5" height="4.6" rx="1.6" transform="rotate(180 16 16)"/><rect x="11.75" y=".5" width="8.5" height="4.6" rx="1.6" transform="rotate(240 16 16)"/><rect x="11.75" y=".5" width="8.5" height="4.6" rx="1.6" transform="rotate(300 16 16)"/></svg><span>Planificador de eventos</span></span>
-    <div class="app-actions">
-      <button type="button" class="btn" id="rates-btn" onclick="openRates()">Mis tarifas</button>
+    <nav class="app-actions" aria-label="Principal">
+      <button type="button" class="nav-btn" id="plans-btn" onclick="openPlans()">Planes</button>
+      <button type="button" class="nav-btn" id="rates-btn" onclick="openRates()">Tarifas</button>
       <button type="button" class="btn" id="new-plan-btn" onclick="openForm()">Nuevo plan</button>
-    </div>
+    </nav>
   </div>
 </header>
 
@@ -210,16 +211,41 @@
 
     <div class="wrap plan-foot">
       <div id="progress-slot"></div>
-      <p class="note"><span id="save-note"></span> <button type="button" class="text-btn" onclick="deletePlan()">Borrar este plan</button></p>
+      <p class="note"><span id="save-note"></span> <button type="button" class="text-btn" onclick="deleteOpenPlan()">Borrar este plan</button></p>
     </div>
   </div>
 
+  <!-- MIS PLANES -->
+  <div class="wrap panel plans">
+    <div class="panel-head">
+      <h1 id="plans-title" tabindex="-1">Mis planes</h1>
+      <button type="button" class="btn panel-back" onclick="closePanel()">Volver</button>
+      <p class="note">Se guardan solo en este navegador. <span id="plans-status" class="panel-status" role="status"></span></p>
+    </div>
+    <section aria-labelledby="plans-title">
+      <p class="no-results" id="plans-empty">Todavía no hay ninguno. Cada plan que prepares se guardará aquí.</p>
+      <ul class="saved-plans" id="plans-list"></ul>
+    </section>
+    <section aria-labelledby="backup-title">
+      <div class="part-head">
+        <h2 id="backup-title">Copia de seguridad</h2>
+        <p class="note">Un archivo con tus planes, tus tarifas y los datos de tu negocio. Contiene datos de clientes: guárdalo en un sitio seguro.</p>
+      </div>
+      <div class="backup">
+        <button type="button" class="btn" onclick="downloadBackup()">Descargar copia</button>
+        <button type="button" class="btn" onclick="byId('backup-file').click()">Recuperar una copia</button>
+        <input type="file" id="backup-file" accept="application/json,.json" aria-label="Archivo de la copia" hidden>
+      </div>
+      <p class="note" id="backup-status" role="status"></p>
+    </section>
+  </div>
+
   <!-- MIS TARIFAS -->
-  <form class="wrap rates" id="rates-form" autocomplete="off">
-    <div class="rates-head">
+  <form class="wrap panel rates" id="rates-form" autocomplete="off">
+    <div class="panel-head">
       <h1 id="rates-title" tabindex="-1">Mis tarifas</h1>
-      <button type="button" class="btn" id="rates-back" onclick="closeRates()">Volver</button>
-      <p class="note">Se aplican a los planes nuevos; el que tengas abierto no cambia. Se guardan solo en este navegador. <span id="rates-status" role="status"></span></p>
+      <button type="button" class="btn panel-back" onclick="closePanel()">Volver</button>
+      <p class="note">Se aplican a los planes nuevos; el que tengas abierto no cambia. Se guardan solo en este navegador. <span id="rates-status" class="panel-status" role="status"></span></p>
     </div>
     <section aria-labelledby="usual-title">
       <div class="part-head">
@@ -288,5 +314,6 @@
 <script src="/static/edit.js"></script>
 <script src="/static/rates.js"></script>
 <script src="/static/proposal.js"></script>
+<script src="/static/plans.js"></script>
 </body>
 </html>
